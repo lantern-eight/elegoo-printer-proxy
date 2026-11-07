@@ -63,6 +63,7 @@ _TAIL_SIZE = 65_536
 
 _RE_CSV = re.compile(r'=\s*(.+)')
 _RE_SINGLE = re.compile(r'=\s*([\d.]+)')
+_RE_LIST_SEPARATOR = re.compile(r'[;,]')
 
 
 def _parse_csv(line: str) -> list[float]:
@@ -83,13 +84,20 @@ def _parse_filament_names(line: str) -> list[str]:
   return [name.strip().strip('"') for name in raw.split(';') if name.strip()]
 
 
-def _parse_semicolon_floats(line: str) -> list[float]:
+def _parse_float_list(line: str) -> list[float]:
+  '''Parse a config-block list such as ``; filament_density = 1.25,1.26``.
+
+  ElegooSlicer 1.5.3.5 separates the values with commas; semicolons are still
+  accepted.
+  '''
   match = _RE_CSV.search(line)
   if not match:
     return []
   try:
     return [
-      float(value.strip()) for value in match.group(1).split(';') if value.strip()
+      float(value.strip())
+      for value in _RE_LIST_SEPARATOR.split(match.group(1))
+      if value.strip()
     ]
   except ValueError:
     return []
@@ -169,7 +177,10 @@ def _parse_filament_data(tail_text: str) -> FilamentData:
       filament_data.per_slot_grams = _parse_csv(line)
     elif line.startswith('; total filament used [g]'):
       filament_data.total_grams = _parse_single(line)
-    elif line.startswith('; filament cost') or line.startswith('; filament_cost'):
+    elif line.startswith('; filament cost'):
+      # This print's cost per slot. The config block's '; filament_cost' is the
+      # price per kg set in the slicer; it comes later in the file, so reading
+      # it here would replace the print's cost.
       filament_data.per_slot_cost = _parse_csv(line)
     elif line.startswith('; total filament cost'):
       filament_data.total_cost = _parse_single(line)
@@ -184,9 +195,9 @@ def _parse_filament_data(tail_text: str) -> FilamentData:
     elif line.startswith('; filament_settings_id'):
       filament_data.filament_names = _parse_filament_names(line)
     elif line.startswith('; filament_density'):
-      filament_data.per_slot_density = _parse_semicolon_floats(line)
+      filament_data.per_slot_density = _parse_float_list(line)
     elif line.startswith('; filament_diameter'):
-      filament_data.per_slot_diameter = _parse_semicolon_floats(line)
+      filament_data.per_slot_diameter = _parse_float_list(line)
 
   # Fallback: infer minimum filament changes from per-slot usage when slicer
   # omits '; total filament change' (e.g. by-object multicolor with one color

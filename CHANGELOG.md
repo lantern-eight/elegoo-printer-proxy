@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 
+## [2.0.1] - 2026-11-07
+
+### Fixed
+
+- `per_slot_cost` is this print's cost per slot, from `; filament cost`. The config
+  block's `; filament_cost` (the price per kg set in the slicer) comes later in the
+  file and replaced it, so the API reported e.g. `[20, 20, 20, 20]` instead of
+  `[0.0, 0.06, 0.0, 0.0]`.
+- `per_slot_density` and `per_slot_diameter` are filled in. ElegooSlicer writes
+  these lists with commas (`1.25,1.26,1.26,1.26`), which the parser, expecting
+  semicolons, rejected, so both were always empty.
+
 ## [1.2.0] - 2026-03-18
 
 ### Added

@@ -200,12 +200,25 @@ class TestParseFilamentData:
     filament_data = parse_filament_data(data)
     assert filament_data.per_slot_cost == [0.41, 0.24, 0.0, 0.0]
 
-  def test_per_slot_cost_filament_cost_format(self):
-    '''ElegooSlicer writes ; filament_cost = ... in CONFIG_BLOCK (underscore).'''
-    data = make_gcode(per_slot_cost='12.6,17.99,0,0')
-    raw = data.replace(b'; filament cost = ', b'; filament_cost = ')
+  def test_config_block_price_does_not_replace_print_cost(self):
+    '''CONFIG_BLOCK's ; filament_cost is the price per kg, not this print's cost.'''
+    data = make_gcode(per_slot_cost='0.00, 0.06, 0.00, 0.00', total_cost=0.06)
+    raw = data.replace(
+      b'; CONFIG_BLOCK_END',
+      b'; filament_cost = 20,20,20,20\n; CONFIG_BLOCK_END',
+    )
     filament_data = parse_filament_data(raw)
-    assert filament_data.per_slot_cost == [12.6, 17.99, 0.0, 0.0]
+    assert filament_data.per_slot_cost == [0.0, 0.06, 0.0, 0.0]
+    assert filament_data.total_cost == pytest.approx(0.06)
+
+  def test_config_block_price_alone_is_not_a_cost(self):
+    data = make_gcode()
+    raw = data.replace(
+      b'; CONFIG_BLOCK_END',
+      b'; filament_cost = 12.6,17.99,0,0\n; CONFIG_BLOCK_END',
+    )
+    filament_data = parse_filament_data(raw)
+    assert filament_data.per_slot_cost == []
 
   def test_total_filament_changes(self):
     data = make_gcode(total_filament_changes=46)
@@ -280,6 +293,18 @@ class TestParseFilamentData:
 
   def test_filament_diameter_semicolon_separated(self):
     data = make_gcode(filament_diameter='1.75;1.75;1.75;1.75')
+    filament_data = parse_filament_data(data)
+    assert filament_data.per_slot_diameter == [1.75, 1.75, 1.75, 1.75]
+
+  def test_filament_density_comma_separated(self):
+    '''The form ElegooSlicer 1.5.3.5 writes.'''
+    data = make_gcode(filament_density='1.25,1.26,1.26,1.26')
+    filament_data = parse_filament_data(data)
+    assert filament_data.per_slot_density == [1.25, 1.26, 1.26, 1.26]
+
+  def test_filament_diameter_comma_separated(self):
+    '''The form ElegooSlicer 1.5.3.5 writes.'''
+    data = make_gcode(filament_diameter='1.75,1.75,1.75,1.75')
     filament_data = parse_filament_data(data)
     assert filament_data.per_slot_diameter == [1.75, 1.75, 1.75, 1.75]
 
