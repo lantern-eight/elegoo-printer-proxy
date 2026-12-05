@@ -1,6 +1,8 @@
-'''Network proxies for the CC2 printer.
+'''Transparent TCP pass-through.
 
-TCP pass-through for MQTT (1883), MQTT-WS (9001), and MJPEG camera (8080).
+Used for the CC2's MQTT (1883) and MQTT-WS (9001) ports, and for the camera
+port (8080) when camera sharing is turned off. With sharing on, the camera
+port is served by camera_server instead.
 '''
 
 from __future__ import annotations

@@ -122,6 +122,8 @@ def make_config(tmp_path, **overrides) -> Config:
     'upload_timeout': 300,
     'max_body_size': 256 * 1024 * 1024,
     'store_gcode': False,
+    'camera_sharing': True,
+    'camera_idle_close': 60,
     'log_level': 'WARNING',
   }
   defaults.update(overrides)

@@ -59,6 +59,14 @@ class TestConfigDefaults:
     config = _load_config()
     assert config.store_gcode is False
 
+  def test_camera_sharing_on_by_default(self):
+    config = _load_config()
+    assert config.camera_sharing is True
+
+  def test_default_camera_idle_close(self):
+    config = _load_config()
+    assert config.camera_idle_close == 60
+
 
 class TestConfigOverrides:
   def test_all_values_from_env(self):
@@ -107,13 +115,46 @@ class TestConfigOverrides:
     config = _load_config(STORE_GCODE=value)
     assert config.store_gcode is True
 
-  @pytest.mark.parametrize('value', ['false', 'False', '0', 'no', ''])
+  @pytest.mark.parametrize('value', ['false', 'False', '0', 'no', 'off', ''])
   def test_store_gcode_falsy_values(self, value):
     config = _load_config(STORE_GCODE=value)
     assert config.store_gcode is False
 
+  @pytest.mark.parametrize('value', ['false', 'False', '0', 'no', 'off', ' OFF '])
+  def test_camera_sharing_can_be_turned_off(self, value):
+    config = _load_config(CAMERA_SHARING=value)
+    assert config.camera_sharing is False
+
+  @pytest.mark.parametrize('value', ['true', '1', 'yes', 'on', 'On', ''])
+  def test_camera_sharing_truthy_and_blank_values(self, value):
+    config = _load_config(CAMERA_SHARING=value)
+    assert config.camera_sharing is True
+
+  @pytest.mark.parametrize(
+    ('value', 'expected'),
+    [('0', 0), ('15', 15), ('2.5', 2.5), ('never', None), (' Never ', None)],
+  )
+  def test_camera_idle_close_values(self, value, expected):
+    config = _load_config(CAMERA_IDLE_CLOSE=value)
+    assert config.camera_idle_close == expected
+
+  def test_blank_camera_idle_close_uses_the_default(self):
+    config = _load_config(CAMERA_IDLE_CLOSE='')
+    assert config.camera_idle_close == 60
+
 
 class TestConfigValidation:
+  @pytest.mark.parametrize('env_var', ['CAMERA_SHARING', 'STORE_GCODE'])
+  def test_unrecognised_true_false_value_raises(self, env_var):
+    # A misspelt switch must not be read as "off" without a word.
+    with pytest.raises(ValueError, match=f'{env_var} must be'):
+      _load_config(**{env_var: 'ture'})
+
+  @pytest.mark.parametrize('value', ['-1', 'soon', 'nan', 'inf'])
+  def test_bad_camera_idle_close_raises(self, value):
+    with pytest.raises(ValueError, match='CAMERA_IDLE_CLOSE must be'):
+      _load_config(CAMERA_IDLE_CLOSE=value)
+
   def test_non_numeric_port_raises(self):
     with pytest.raises(ValueError, match='invalid literal'):
       _load_config(HTTP_PORT='not_a_number')

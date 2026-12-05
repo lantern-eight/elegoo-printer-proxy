@@ -6,6 +6,7 @@ Uses aiohttp test client against a real app with a real storage backend
 
 from __future__ import annotations
 
+import contextlib
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,8 +14,10 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from src.api import API
+from src.camera_mux import CameraMux
 from src.config import Config
 from src.storage import GCodeStorage
+from tests.camera_fakes import SILENT, FakePrinterCamera, jpeg_number
 from tests.conftest import make_gcode
 
 _UTC = ZoneInfo('UTC')
@@ -30,11 +33,26 @@ def _make_app(
   storage: GCodeStorage,
   config: Config | None = None,
   printer_type: str | None = None,
+  camera_mux: CameraMux | None = None,
 ) -> web.Application:
   app = web.Application()
-  api = API(storage, config=config, printer_type=printer_type)
+  api = API(storage, config=config, printer_type=printer_type, camera_mux=camera_mux)
   api.register_routes(app)
   return app
+
+
+@contextlib.asynccontextmanager
+async def _camera_client(storage: GCodeStorage, camera: FakePrinterCamera):
+  '''An API client backed by a running mux and fake printer camera.'''
+  await camera.start()
+  mux = CameraMux(camera.url, idle_close_seconds=0.2, silence_seconds=30)
+  await mux.start()
+  try:
+    async with TestClient(TestServer(_make_app(storage, camera_mux=mux))) as client:
+      yield client, mux
+  finally:
+    await mux.stop()
+    await camera.stop()
 
 
 @pytest.fixture
@@ -81,6 +99,110 @@ class TestHealth:
       body = await response.json()
       assert 'printer_ip' not in body
       assert 'printer_type' not in body
+
+
+class TestHealthCamera:
+  @pytest.mark.asyncio
+  async def test_reports_sharing_off_without_a_mux(self, api_storage):
+    app = _make_app(api_storage)
+    async with TestClient(TestServer(app)) as client:
+      body = await (await client.get('/api/health')).json()
+      assert body['camera'] == {'sharing': False}
+
+  @pytest.mark.asyncio
+  async def test_reports_an_idle_camera(self, api_storage):
+    async with _camera_client(api_storage, FakePrinterCamera()) as (client, _mux):
+      body = await (await client.get('/api/health')).json()
+      assert body['status'] == 'ok'
+      assert body['camera'] == {
+        'sharing': True,
+        'state': 'idle',
+        'viewers': 0,
+        'frames': 0,
+        'reconnects': 0,
+        'last_frame_age_seconds': None,
+      }
+
+  @pytest.mark.asyncio
+  async def test_reports_viewers_while_streaming(self, api_storage):
+    async with _camera_client(api_storage, FakePrinterCamera()) as (client, mux):
+      async with mux.viewer() as viewer:
+        await viewer.next_frame()
+        body = await (await client.get('/api/health')).json()
+      assert body['camera']['state'] == 'streaming'
+      assert body['camera']['viewers'] == 1
+      assert body['camera']['frames'] >= 1
+
+
+# ===================================================================
+# GET /api/camera/snapshot
+# ===================================================================
+
+
+class TestCameraSnapshot:
+  @pytest.mark.asyncio
+  async def test_returns_the_latest_frame_as_a_jpeg(self, api_storage):
+    async with _camera_client(api_storage, FakePrinterCamera()) as (client, _mux):
+      response = await client.get('/api/camera/snapshot')
+      assert response.status == 200
+      assert response.content_type == 'image/jpeg'
+      assert response.headers['Cache-Control'] == 'no-store'
+      assert jpeg_number(await response.read()) >= 1
+
+  @pytest.mark.asyncio
+  async def test_polling_uses_one_printer_connection(self, api_storage):
+    camera = FakePrinterCamera()
+    async with _camera_client(api_storage, camera) as (client, _mux):
+      for _ in range(4):
+        response = await client.get('/api/camera/snapshot')
+        assert response.status == 200
+      assert camera.connections_opened == 1
+
+  @pytest.mark.asyncio
+  async def test_503_when_the_printer_sends_no_picture(self, api_storage):
+    camera = FakePrinterCamera(behavior=SILENT)
+    async with _camera_client(api_storage, camera) as (client, _mux):
+      response = await client.get('/api/camera/snapshot', params={'wait': '0.1'})
+      assert response.status == 503
+      assert (await response.json())['error'] == 'no_camera_frame'
+
+  @pytest.mark.asyncio
+  async def test_404_when_sharing_is_off(self, api_storage):
+    app = _make_app(api_storage)
+    async with TestClient(TestServer(app)) as client:
+      response = await client.get('/api/camera/snapshot')
+      assert response.status == 404
+      assert (await response.json())['error'] == 'camera_sharing_off'
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize('wait', ['soon', '-1', '0', '31', 'nan'])
+  async def test_400_for_an_unusable_wait(self, api_storage, wait):
+    async with _camera_client(api_storage, FakePrinterCamera()) as (client, _mux):
+      response = await client.get('/api/camera/snapshot', params={'wait': wait})
+      assert response.status == 400
+
+  @pytest.mark.asyncio
+  async def test_503_when_too_many_viewers(self, api_storage):
+    camera = FakePrinterCamera()
+    await camera.start()
+    mux = CameraMux(camera.url, max_viewers=1)
+    await mux.start()
+    try:
+      app = _make_app(api_storage, camera_mux=mux)
+      async with TestClient(TestServer(app)) as client, mux.viewer():
+        response = await client.get('/api/camera/snapshot')
+        assert response.status == 503
+        assert (await response.json())['error'] == 'too_many_viewers'
+    finally:
+      await mux.stop()
+      await camera.stop()
+
+  @pytest.mark.asyncio
+  async def test_503_while_shutting_down(self, api_storage):
+    async with _camera_client(api_storage, FakePrinterCamera()) as (client, mux):
+      await mux.stop()
+      response = await client.get('/api/camera/snapshot')
+      assert response.status == 503
 
 
 # ===================================================================

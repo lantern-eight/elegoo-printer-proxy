@@ -27,7 +27,7 @@ services:
     ports:
       - "192.168.1.101:80:80"      # HTTP uploads + REST API
       - "192.168.1.101:1883:1883"  # MQTT (slicer C++ library)
-      - "192.168.1.101:8080:8080"  # camera MJPEG stream
+      - "192.168.1.101:8080:8080"  # shared camera stream
       - "192.168.1.101:9001:9001"  # MQTT over WebSocket (Device page JS)
     volumes:
       - ./gcode-archive/cc2:/data/gcode
@@ -49,7 +49,8 @@ services:
       - "192.168.1.102:80:80"          # REST API + HTTP pass-through
       - "192.168.1.102:3030:3030"      # WebSocket/SDCP control + uploads
       - "192.168.1.102:3000:3000/udp"  # discovery relay (rewrites MainboardIP)
-      - "192.168.1.102:8080:8080"      # camera
+      - "192.168.1.102:8080:8080"      # shared camera stream (clients are sent
+                                       # to this port: keep both numbers equal)
     volumes:
       - ./gcode-archive/cc1:/data/gcode
     env_file:

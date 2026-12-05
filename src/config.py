@@ -51,6 +51,48 @@ def _parse_non_negative_int(env_var: str, default: str) -> int:
   return value
 
 
+_TRUE_WORDS = frozenset(('true', '1', 'yes', 'on'))
+_FALSE_WORDS = frozenset(('false', '0', 'no', 'off'))
+
+
+def _parse_bool(env_var: str, default: bool) -> bool:
+  '''Parse an on/off switch. Unset or blank means *default*.
+
+  Anything unrecognised is an error rather than "off", so a misspelt
+  value cannot silently disable (or fail to disable) a feature.
+  '''
+  raw = (os.getenv(env_var) or '').strip().lower()
+  if not raw:
+    return default
+  if raw in _TRUE_WORDS:
+    return True
+  if raw in _FALSE_WORDS:
+    return False
+  raise ValueError(f'{env_var} must be true or false, got {raw!r}')
+
+
+def _parse_camera_idle_close() -> float | None:
+  '''Seconds to keep the printer camera connection with nobody watching.
+
+  `never` (None) keeps it open. Unset or blank means 60.
+  '''
+  raw = (os.getenv('CAMERA_IDLE_CLOSE') or '').strip().lower()
+  if not raw:
+    return 60
+  if raw == 'never':
+    return None
+  try:
+    seconds = float(raw)
+  except ValueError:
+    seconds = -1.0
+  if not 0 <= seconds < float('inf'):
+    raise ValueError(
+      f"CAMERA_IDLE_CLOSE must be a number of seconds (0 or more) or 'never', "
+      f'got {raw!r}'
+    )
+  return int(seconds) if seconds.is_integer() else seconds
+
+
 @dataclass(frozen=True)
 class Config:
   printer_ip: str | None = field(
@@ -104,9 +146,17 @@ class Config:
   )
 
   store_gcode: bool = field(
-    default_factory=lambda: (
-      os.getenv('STORE_GCODE', 'false').lower() in ('true', '1', 'yes')
-    ),
+    default_factory=lambda: _parse_bool('STORE_GCODE', default=False),
   )
+
+  # Camera sharing: every viewer of this proxy's camera port shares one
+  # connection to the printer, which only allows four. Off restores the
+  # plain TCP pass-through (one printer connection per viewer).
+  camera_sharing: bool = field(
+    default_factory=lambda: _parse_bool('CAMERA_SHARING', default=True),
+  )
+  # Seconds the shared printer connection stays open after the last viewer
+  # leaves; None (CAMERA_IDLE_CLOSE=never) keeps it open.
+  camera_idle_close: float | None = field(default_factory=_parse_camera_idle_close)
 
   log_level: str = field(default_factory=lambda: os.getenv('LOG_LEVEL', 'INFO'))

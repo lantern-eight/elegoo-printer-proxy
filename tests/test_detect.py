@@ -17,7 +17,7 @@ class TestDetectPrinterType:
         return b'{"id":0,"method":7000,"result":"ok"}'
       return None
 
-    with patch('src.detect._probe_udp', side_effect=mock_probe):
+    with patch('src.detect.probe_udp', side_effect=mock_probe):
       result = await detect_printer_type('192.168.1.100')
     assert result == 'cc2'
 
@@ -28,7 +28,7 @@ class TestDetectPrinterType:
         return b'ok M99999'
       return None
 
-    with patch('src.detect._probe_udp', side_effect=mock_probe):
+    with patch('src.detect.probe_udp', side_effect=mock_probe):
       result = await detect_printer_type('192.168.1.101')
     assert result == 'cc1'
 
@@ -39,7 +39,7 @@ class TestDetectPrinterType:
     async def mock_probe(ip, port, message, probe_timeout):
       return b'response'
 
-    with patch('src.detect._probe_udp', side_effect=mock_probe):
+    with patch('src.detect.probe_udp', side_effect=mock_probe):
       result = await detect_printer_type('192.168.1.50')
     assert result == 'cc2'
 
@@ -49,7 +49,7 @@ class TestDetectPrinterType:
       return None
 
     with (
-      patch('src.detect._probe_udp', side_effect=mock_probe),
+      patch('src.detect.probe_udp', side_effect=mock_probe),
       pytest.raises(RuntimeError, match='Could not detect printer type'),
     ):
       await detect_printer_type('192.168.1.200')
@@ -60,7 +60,7 @@ class TestDetectPrinterType:
       return None
 
     with (
-      patch('src.detect._probe_udp', side_effect=mock_probe),
+      patch('src.detect.probe_udp', side_effect=mock_probe),
       pytest.raises(RuntimeError, match='192.168.1.200'),
     ):
       await detect_printer_type('192.168.1.200')
@@ -74,7 +74,7 @@ class TestDetectPrinterType:
       return None
 
     with (
-      patch('src.detect._probe_udp', side_effect=mock_probe),
+      patch('src.detect.probe_udp', side_effect=mock_probe),
       pytest.raises(RuntimeError),
     ):
       await detect_printer_type('192.168.1.50', probe_timeout=5.0)

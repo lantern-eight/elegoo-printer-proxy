@@ -188,3 +188,6 @@ docker-compose.yml
 .DS_Store
 .env.*
 !.env.example
+
+# Local planning notes (not committed)
+plans/
