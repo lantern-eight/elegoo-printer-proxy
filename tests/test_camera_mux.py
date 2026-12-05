@@ -907,6 +907,13 @@ class TestWakingTheCamera:
 
 class TestFailureReasons:
   @pytest.mark.asyncio
+  async def test_refusal_is_reported_in_the_printer_s_own_words(self, caplog):
+    camera = FakePrinterCamera(behavior=REFUSE)
+    async with _running(camera) as mux, mux.viewer():
+      await wait_until(lambda: mux.stats()['reconnects'] >= 1, message='a retry')
+    assert 'the printer answered HTTP 500 (camera not ready)' in caplog.text
+
+  @pytest.mark.asyncio
   async def test_silence_is_reported_as_silence(self, caplog):
     camera = FakePrinterCamera(behavior=SILENT)
     async with _running(camera, silence_seconds=0.05) as mux, mux.viewer():

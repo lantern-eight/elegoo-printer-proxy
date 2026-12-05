@@ -226,6 +226,23 @@ async def _read_part_headers(buffer: _ChunkBuffer) -> int | None:
 # ------------------------------------------------------------------
 
 
+async def _refusal_words(response: aiohttp.ClientResponse) -> str:
+  '''What the printer said when it refused, for the log: ' (camera not ready)'.
+
+  The CC1 says why in the body: `camera not ready` when the camera is
+  switched off, `too many client` when four viewers are connected.
+  '''
+  try:
+    async with asyncio.timeout(1):
+      body = await response.content.read(200)
+  except (TimeoutError, aiohttp.ClientError, OSError):
+    return ''
+  words = ''.join(
+    character for character in body.decode('latin-1') if character.isprintable()
+  ).strip()
+  return f' ({words[:80]})' if words else ''
+
+
 class RetryBackoff:
   '''How long to wait before reconnecting: doubles after every failure.
 
@@ -568,7 +585,10 @@ class CameraMux:
       response = await self._session.get(self._upstream_url)
     async with response:
       if response.status != 200:
-        raise CameraRefusedError(f'the printer answered HTTP {response.status}')
+        raise CameraRefusedError(
+          f'the printer answered HTTP {response.status}'
+          + await _refusal_words(response)
+        )
       if not response.content_type.startswith('multipart/'):
         raise CameraStreamError(
           f'the printer answered {response.content_type}, not an MJPEG stream'

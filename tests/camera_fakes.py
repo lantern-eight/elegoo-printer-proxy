@@ -15,7 +15,8 @@ one does (firmware V1.4.49):
   • after power-on: connections are answered 200 and no frames are sent
     until it is switched on, when they start on the open connections
   • after a client switched it off (`refuses_when_off`): connections are
-    answered HTTP 500, the same answer a fifth viewer gets
+    answered HTTP 500 `camera not ready`. A fifth viewer gets the same
+    status with `too many client`.
 '''
 
 from __future__ import annotations

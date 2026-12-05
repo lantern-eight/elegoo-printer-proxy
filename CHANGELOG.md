@@ -39,10 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - CC1: a client closing its camera view no longer freezes everyone else's. The
     relay turns the "camera off" command (`Cmd 386`, `Enable: 0`) into "on" while
     the shared connection is open.
-  - CC1: the camera is off after power-on until a client switches it on. The
-    proxy sends that command itself when someone is watching and no picture
-    arrives, so a detector or a browser gets a picture without Home Assistant or
-    the slicer having to open the camera first.
+  - CC1: the camera is off after power-on, and after any client that reaches the
+    printer directly switches it off, until a client switches it on. The proxy
+    sends that command itself when someone is watching and no picture arrives,
+    so a detector or a browser gets a picture without Home Assistant or the
+    slicer having to open the camera first.
   - `CAMERA_SHARING=false` turns all of it off and restores the plain pass-through.
 - `GET /api/camera/snapshot` returns the newest camera frame as a JPEG, from the
   shared connection. Meant for detectors and anything else that polls.

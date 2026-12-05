@@ -7,7 +7,8 @@ firmware V1.4.49):
     but sends no frames. Once switched on, frames start on the connections
     that are already open.
   • After a client switched it off, the camera port answers `500` with the
-    body `camera not ready`, which is also what a fifth viewer gets.
+    body `camera not ready`, and closes the streams that were open. (A fifth
+    viewer gets `500` too, with `too many client`.)
 
 Either way it stays off until a client sends the camera switch over SDCP
 (Cmd 386, `Enable: 1`).

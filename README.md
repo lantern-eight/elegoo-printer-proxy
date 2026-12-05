@@ -134,7 +134,7 @@ V1.4.49):
 |---|---|---|
 | Stream | `http://<printer>:8080/?action=stream` | `http://<printer>:3031/video` |
 | Connections allowed | 4 | 4 |
-| What the fifth gets | Connection reset | `HTTP 500`, then an open socket with no picture |
+| What the fifth gets | Connection reset | `HTTP 500` (`too many client`), then an open socket with no picture |
 | Frames | About 20 a second, about 34 KB each | About 10 a second, about 42 KB each |
 
 The proxy keeps **one** connection to the printer's camera and serves every viewer
@@ -194,15 +194,16 @@ The first two happen in the SDCP relay on port 3030 and need `ADVERTISE_IP`.
   which freezes every other viewer. While the proxy's connection to the camera is
   open, the relay sends `Enable: 1` in its place. This only covers clients that
   connect through the proxy.
-- **Camera on.** The CC1's camera is off after power-on: its camera port answers,
-  but sends no picture until a client switches it on (`Cmd 386`, `Enable: 1`). The
-  slicer and Home Assistant do that when someone opens a camera view. A detector
-  reading the stream never does. So when someone is looking and the printer's
-  connection has been quiet for 2 seconds, the proxy sends the command itself,
-  over a short connection of its own to the printer's port 3030. The picture
-  starts on the connection that is already open. The same thing brings the
-  picture back when a client that reaches the printer directly switches the
-  camera off.
+- **Camera on.** The CC1's camera can be off. After power-on its camera port
+  answers but sends no picture. After any client switched it off, the port
+  answers `HTTP 500` (`camera not ready`). Either way it stays off until a client
+  sends `Cmd 386`, `Enable: 1`. The slicer and Home Assistant do that when someone
+  opens a camera view; a detector reading the stream never does. So when someone
+  is looking and the printer refuses the stream, or leaves it quiet for 2
+  seconds, the proxy sends the command itself, over a short connection of its
+  own to the printer's port 3030. Measured: a snapshot of a camera that was off
+  came back in 1 second, and a viewer who was watching when another client
+  switched the camera off lost 3 seconds of picture.
 
 ### Turning it off
 
