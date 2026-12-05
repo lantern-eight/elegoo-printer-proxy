@@ -416,6 +416,16 @@ class CameraMux:
   # ---- status ----
 
   @property
+  def upstream_url(self) -> str:
+    '''The printer stream this mux reads.'''
+    return self._upstream_url
+
+  @property
+  def idle_close_seconds(self) -> float | None:
+    '''Seconds the printer connection outlives the last viewer; None is never.'''
+    return self._idle_close_seconds
+
+  @property
   def upstream_open(self) -> bool:
     '''True while the mux holds, or is trying to regain, the printer connection.
 
