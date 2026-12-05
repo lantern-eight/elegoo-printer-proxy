@@ -7,19 +7,17 @@ for exactly the traffic it exists to capture: the slicer connects its
 WebSocket to the proxy but uploads straight to the printer.
 
 This relay forwards probes to the real printer and rewrites MainboardIP in
-the reply to the proxy's advertised address, so the slicer keeps every
-operation on the proxy.
-
-The video stream URL is intentionally NOT rewritten, the printer serves
-video directly to clients. The proxy does not relay the video port (see README).
+the reply to the proxy's advertised address (see sdcp_rewrite), so the
+slicer keeps every operation on the proxy.
 '''
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from .sdcp_rewrite import rewrite_printer_address
 
 if TYPE_CHECKING:
   from .config import Config
@@ -73,51 +71,6 @@ class _ForwardProtocol(asyncio.DatagramProtocol):
       self._transport.close()
 
 
-def rewrite_mainboard_ip_str(payload: str, printer_ip: str, advertise_ip: str) -> str:
-  '''
-  Replace MainboardIP values equal to printer_ip with advertise_ip.
-
-  Returns the payload unchanged when it is not valid JSON or contains no
-  matching field. Only exact MainboardIP fields are touched — strings that
-  merely embed the printer address (e.g. the video stream URL) are left
-  alone so direct-to-printer streams keep working.
-  '''
-  try:
-    data = json.loads(payload)
-  except (ValueError, json.JSONDecodeError):
-    return payload
-  if not _rewrite_in_place(data, printer_ip, advertise_ip):
-    return payload
-  return json.dumps(data)
-
-
-def rewrite_mainboard_ip(payload: bytes, printer_ip: str, advertise_ip: str) -> bytes:
-  '''Bytes wrapper around rewrite_mainboard_ip_str.'''
-  try:
-    text = payload.decode('utf-8')
-  except UnicodeDecodeError:
-    return payload
-  result = rewrite_mainboard_ip_str(text, printer_ip, advertise_ip)
-  if result is text:
-    return payload
-  return result.encode('utf-8')
-
-
-def _rewrite_in_place(node: Any, printer_ip: str, advertise_ip: str) -> bool:
-  changed = False
-  if isinstance(node, dict):
-    for key, value in node.items():
-      if key == 'MainboardIP' and value == printer_ip:
-        node[key] = advertise_ip
-        changed = True
-      else:
-        changed = _rewrite_in_place(value, printer_ip, advertise_ip) or changed
-  elif isinstance(node, list):
-    for item in node:
-      changed = _rewrite_in_place(item, printer_ip, advertise_ip) or changed
-  return changed
-
-
 class DiscoveryRelayProtocol(asyncio.DatagramProtocol):
   '''Accepts discovery probes and answers with rewritten printer replies.'''
 
@@ -160,7 +113,7 @@ class DiscoveryRelayProtocol(asyncio.DatagramProtocol):
       logger.debug('Discovery: no printer reply for probe from %s', addr)
       return
 
-    rewritten = rewrite_mainboard_ip(reply, self._printer_ip, self._advertise_ip)
+    rewritten = rewrite_printer_address(reply, self._printer_ip, self._advertise_ip)
     if self._transport is None:
       return
     self._transport.sendto(rewritten, addr)

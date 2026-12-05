@@ -16,8 +16,8 @@ import aiohttp
 from aiohttp import web
 
 from .cc1_upload import CC1UploadCapture
-from .discovery_relay import rewrite_mainboard_ip_str
 from .http_proxy import forward_to_printer
+from .sdcp_rewrite import rewrite_printer_address_str
 from .storage import GCodeStorage
 
 if TYPE_CHECKING:
@@ -73,7 +73,7 @@ class WSProxy:
     printer_ip = self._config.printer_ip
     if not advertise_ip or not printer_ip or 'MainboardIP' not in data:
       return data
-    return rewrite_mainboard_ip_str(data, printer_ip, advertise_ip)
+    return rewrite_printer_address_str(data, printer_ip, advertise_ip)
 
   # ---- request routing ----
 

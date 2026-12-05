@@ -21,7 +21,7 @@ from aiohttp import web
 
 from .cc1_upload import CC1UploadCapture
 from .config import Config
-from .discovery_relay import rewrite_mainboard_ip
+from .sdcp_rewrite import rewrite_printer_address
 from .storage import GCodeStorage
 from .upload_session import BaseUploadSession, ChunkSessionManager
 
@@ -87,7 +87,7 @@ async def forward_to_printer(
         if (low := k.lower()) not in HOP_BY_HOP and low != 'content-length'
       }
       if config and config.advertise_ip and resp_body and b'MainboardIP' in resp_body:
-        resp_body = rewrite_mainboard_ip(
+        resp_body = rewrite_printer_address(
           resp_body,
           config.printer_ip or '',
           config.advertise_ip,
