@@ -376,8 +376,8 @@ class TestResponseForwarding:
     '''Non-upload responses (status page, file list, etc.) pass through unchanged.'''
     proxy = _make_proxy(tmp_path)
     printer_body = b'{"status":"idle","temp":25.3}'
-    proxy._forward = AsyncMock(
-      return_value=(200, printer_body, {'Content-Type': 'application/json'})
+    proxy._client = mock_aiohttp_client(
+      body=printer_body, headers={'Content-Type': 'application/json'}
     )
 
     request = _mock_request('GET', '/api/status')
@@ -658,7 +658,7 @@ class TestHeaderFiltering:
   @pytest.mark.asyncio
   async def test_passthrough_returns_502_on_unreachable(self, tmp_path):
     proxy = _make_proxy(tmp_path)
-    proxy._forward = AsyncMock(return_value=(None, None, None))
+    proxy._client = mock_aiohttp_client(error=aiohttp.ClientError())
 
     request = _mock_request('GET', '/api/status')
     response = await proxy._passthrough(request)

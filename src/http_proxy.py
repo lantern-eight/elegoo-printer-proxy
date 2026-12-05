@@ -42,9 +42,58 @@ HOP_BY_HOP = frozenset(
 )
 
 
+# Chunk size when streaming a body to disk or to a client (64 KB).
+_STREAM_CHUNK_SIZE = 64 * 1024
+
+# Printer responses larger than this are streamed to the client instead of
+# being held in memory. Small enough that a download never costs real
+# memory, large enough that every JSON reply stays below it.
+STREAM_RESPONSE_BYTES = 1024 * 1024
+
 # ------------------------------------------------------------------
-# Shared proxy helper
+# Shared proxy helpers
 # ------------------------------------------------------------------
+
+
+def _request_headers_for_printer(headers, extra_headers=None) -> dict[str, str]:
+  '''A client's request headers, minus the ones that must not be forwarded.'''
+  forwarded = {
+    name: value
+    for name, value in headers.items()
+    if (lowered := name.lower()) not in HOP_BY_HOP and lowered != 'host'
+  }
+  if extra_headers:
+    forwarded.update(extra_headers)
+  return forwarded
+
+
+def _response_headers_for_client(headers, *, keep_content_length: bool) -> dict:
+  '''The printer's response headers, minus the ones that must not be forwarded.
+
+  Content-Length is dropped for buffered responses, whose body may be
+  rewritten (aiohttp recomputes it), and kept for streamed ones.
+  '''
+  return {
+    name: value
+    for name, value in headers.items()
+    if (lowered := name.lower()) not in HOP_BY_HOP
+    and (keep_content_length or lowered != 'content-length')
+  }
+
+
+async def _read_buffered(
+  response: aiohttp.ClientResponse, config: Config | None
+) -> tuple[int, bytes, dict]:
+  '''Read a whole printer response, rewriting MainboardIP when advertising.'''
+  body = await response.read()
+  headers = _response_headers_for_client(response.headers, keep_content_length=False)
+  if config and config.advertise_ip and body and b'MainboardIP' in body:
+    body = rewrite_printer_address(
+      body,
+      config.printer_ip or '',
+      config.advertise_ip,
+    )
+  return response.status, body, headers
 
 
 async def forward_to_printer(
@@ -66,36 +115,93 @@ async def forward_to_printer(
 
   Returns *(None, None, None)* when the printer is unreachable.
   '''
-  fwd_headers = {
-    k: v
-    for k, v in headers.items()
-    if (low := k.lower()) not in HOP_BY_HOP and low != 'host'
-  }
-  if extra_headers:
-    fwd_headers.update(extra_headers)
   try:
     async with client.request(
       method,
       f'{printer_url}{path_qs}',
-      headers=fwd_headers,
+      headers=_request_headers_for_printer(headers, extra_headers),
       data=body,
     ) as response:
-      resp_body = await response.read()
-      resp_headers = {
-        k: v
-        for k, v in response.headers.items()
-        if (low := k.lower()) not in HOP_BY_HOP and low != 'content-length'
-      }
-      if config and config.advertise_ip and resp_body and b'MainboardIP' in resp_body:
-        resp_body = rewrite_printer_address(
-          resp_body,
-          config.printer_ip or '',
-          config.advertise_ip,
-        )
-      return response.status, resp_body, resp_headers
+      return await _read_buffered(response, config)
   except (TimeoutError, aiohttp.ClientError) as exc:
     logger.error('Printer unreachable at %s: %s', printer_url, exc)
     return None, None, None
+
+
+async def passthrough_to_printer(
+  request: web.Request,
+  client: aiohttp.ClientSession,
+  printer_url: str,
+  *,
+  config: Config | None = None,
+  extra_headers: dict[str, str] | None = None,
+) -> web.StreamResponse:
+  '''Forward a request the proxy does not handle itself and relay the answer.
+
+  Answers of a known size above STREAM_RESPONSE_BYTES (G-code downloads,
+  time-lapse videos) are streamed to the client as they arrive. Everything
+  else is read whole, as forward_to_printer does, so MainboardIP can be
+  rewritten. An answer of unknown size is also read whole: the printers
+  send a Content-Length with their files, and their small JSON replies are
+  the ones that need rewriting.
+
+  Returns 502 when the printer is unreachable.
+  '''
+  body = await request.read() if request.can_read_body else None
+  logger.debug(
+    'Passthrough: %s %s (%d bytes in)',
+    request.method,
+    request.path_qs,
+    len(body) if body else 0,
+  )
+  try:
+    async with client.request(
+      request.method,
+      f'{printer_url}{request.path_qs}',
+      headers=_request_headers_for_printer(request.headers, extra_headers),
+      data=body,
+    ) as printer_response:
+      if _is_large(printer_response):
+        return await _stream_to_client(request, printer_response)
+      status, resp_body, headers = await _read_buffered(printer_response, config)
+      return web.Response(status=status, body=resp_body, headers=headers)
+  except (TimeoutError, aiohttp.ClientError) as exc:
+    logger.error('Printer unreachable at %s: %s', printer_url, exc)
+    return web.json_response({'error': 'printer_unreachable'}, status=502)
+
+
+def _is_large(response: aiohttp.ClientResponse) -> bool:
+  try:
+    return int(response.headers.get('Content-Length', '')) > STREAM_RESPONSE_BYTES
+  except ValueError:
+    return False
+
+
+async def _stream_to_client(
+  request: web.Request, printer_response: aiohttp.ClientResponse
+) -> web.StreamResponse:
+  '''Relay a large printer response chunk by chunk, never holding it whole.'''
+  response = web.StreamResponse(
+    status=printer_response.status,
+    headers=_response_headers_for_client(
+      printer_response.headers, keep_content_length=True
+    ),
+  )
+  # The promised Content-Length cannot be taken back if the printer drops
+  # mid-file. Closing the connection afterwards is what tells the client
+  # the body was cut short, rather than leaving it waiting on a keep-alive.
+  response.force_close()
+  await response.prepare(request)
+  try:
+    async for chunk in printer_response.content.iter_chunked(_STREAM_CHUNK_SIZE):
+      await response.write(chunk)
+  except (TimeoutError, aiohttp.ClientError) as exc:
+    logger.warning(
+      'Printer stopped sending %s part-way through: %s', request.path_qs, exc
+    )
+  except ConnectionError:
+    logger.debug('Client went away while downloading %s', request.path_qs)
+  return response
 
 
 # ------------------------------------------------------------------
@@ -133,9 +239,6 @@ class _UploadSession(BaseUploadSession):
 # ------------------------------------------------------------------
 
 _RE_RANGE = re.compile(r'bytes\s+(\d+)-(\d+)/(\d+)')
-
-# Chunk size when streaming single-shot uploads to disk (64 KB)
-_STREAM_CHUNK_SIZE = 64 * 1024
 
 
 def _parse_content_range(header: str | None) -> tuple[int, int, int] | None:
@@ -304,26 +407,14 @@ class HTTPProxy:
 
   # ---- transparent passthrough ----
 
-  async def _passthrough(self, request: web.Request) -> web.Response:
-    body = await request.read() if request.can_read_body else None
-    logger.debug(
-      'Passthrough: %s %s (%d bytes in)',
-      request.method,
-      request.path_qs,
-      len(body) if body else 0,
+  async def _passthrough(self, request: web.Request) -> web.StreamResponse:
+    return await passthrough_to_printer(
+      request,
+      self._client,
+      self._printer,
+      config=self._config,
+      extra_headers={'Host': self._config.printer_ip},
     )
-    status, resp_body, headers = await self._forward(
-      request.method,
-      request.path_qs,
-      request.headers,
-      body,
-    )
-    if status is None:
-      return web.json_response(
-        {'error': 'printer_unreachable'},
-        status=502,
-      )
-    return web.Response(status=status, body=resp_body, headers=headers)
 
   # ---- low-level forward ----
 

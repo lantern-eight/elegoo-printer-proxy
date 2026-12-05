@@ -17,7 +17,7 @@ from aiohttp import web
 
 from .camera_mux import CameraMux
 from .cc1_upload import CC1UploadCapture
-from .http_proxy import forward_to_printer
+from .http_proxy import forward_to_printer, passthrough_to_printer
 from .sdcp_rewrite import keep_video_enabled_str, rewrite_printer_address_str
 from .storage import GCodeStorage
 
@@ -191,26 +191,13 @@ class WSProxy:
 
   # ---- HTTP passthrough ----
 
-  async def _passthrough(self, request: web.Request) -> web.Response:
-    body = await request.read() if request.can_read_body else None
-    logger.debug(
-      'Passthrough: %s %s (%d bytes in)',
-      request.method,
-      request.path_qs,
-      len(body) if body else 0,
-    )
-    status, resp_body, resp_headers = await forward_to_printer(
+  async def _passthrough(self, request: web.Request) -> web.StreamResponse:
+    return await passthrough_to_printer(
+      request,
       self._client,
       self._printer_http_url,
-      request.method,
-      request.path_qs,
-      request.headers,
-      body,
       config=self._config,
     )
-    if status is None:
-      return web.json_response({'error': 'printer_unreachable'}, status=502)
-    return web.Response(status=status, body=resp_body, headers=resp_headers)
 
   async def _forward_raw(
     self,
