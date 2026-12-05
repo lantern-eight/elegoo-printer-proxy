@@ -9,8 +9,13 @@ printers (see README, "Camera sharing"):
 It counts connections so tests can assert that many viewers share one
 printer connection, and it can misbehave on demand (stay silent, refuse
 with HTTP 500, reset, or drop mid-stream). Setting `awake` to False makes
-it behave like a CC1 whose camera is switched off: connections are
-accepted and answered, and no frames are sent until it is True again.
+it behave like a CC1 whose camera is off, in either of the two ways a real
+one does (firmware V1.4.49):
+
+  • after power-on: connections are answered 200 and no frames are sent
+    until it is switched on, when they start on the open connections
+  • after a client switched it off (`refuses_when_off`): connections are
+    answered HTTP 500, the same answer a fifth viewer gets
 '''
 
 from __future__ import annotations
@@ -74,8 +79,10 @@ class FakePrinterCamera:
     self.script: list[str] = []
     # Stop sending after this many frames on a connection, then close it.
     self.frames_per_connection: int | None = None
-    # False: the camera is switched off. Streams stay open and send nothing.
+    # False: the camera is off. Streams stay open and send nothing, or with
+    # refuses_when_off, new connections are answered HTTP 500.
     self.awake = True
+    self.refuses_when_off = False
     self.connections_opened = 0
     self.active_connections = 0
     self._frame_number = 0
@@ -112,6 +119,8 @@ class FakePrinterCamera:
     self.connections_opened += 1
     self.active_connections += 1
     behavior = self.script.pop(0) if self.script else self.behavior
+    if not self.awake and self.refuses_when_off:
+      behavior = REFUSE
     try:
       await self._serve(reader, writer, behavior)
     except (ConnectionError, asyncio.CancelledError):
@@ -134,7 +143,10 @@ class FakePrinterCamera:
       writer.transport.abort()
       return
     if behavior == REFUSE:
-      writer.write(b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n')
+      writer.write(
+        b'HTTP/1.1 500 Internal Server Error\r\n'
+        b'Content-Length: 16         \r\n\r\ncamera not ready'
+      )
       await writer.drain()
       await reader.read()  # hold the socket until the client gives up
       return

@@ -652,10 +652,11 @@ class TestWakingTheCamera:
   def _waker(camera: FakePrinterCamera, *, works: bool = True):
     calls = []
 
-    async def wake() -> None:
+    async def wake() -> bool:
       calls.append(camera.connections_opened)
       if works:
         camera.awake = True
+      return True  # the printer acknowledged, whether or not it helped
 
     return wake, calls
 
@@ -814,6 +815,85 @@ class TestWakingTheCamera:
       assert calls == []
       await wait_until(lambda: len(calls) == 1, message='the wake')
       assert await mux.latest_frame(wait_seconds=2) is not None
+
+  @pytest.mark.asyncio
+  async def test_camera_that_refuses_because_it_is_off_is_switched_on(self):
+    # After a client switched it off, a CC1 answers the stream with HTTP 500.
+    camera = FakePrinterCamera()
+    camera.awake = False
+    camera.refuses_when_off = True
+    wake, calls = self._waker(camera)
+    # A long first retry wait: only connecting again at once can pass.
+    async with (
+      _running(camera, retry_initial_seconds=30, wake_camera=wake) as mux,
+      mux.viewer() as viewer,
+    ):
+      async with asyncio.timeout(2):
+        await viewer.next_frame()
+      assert len(calls) == 1
+      assert camera.connections_opened == 2
+      assert mux.stats()['reconnects'] == 0
+
+  @pytest.mark.asyncio
+  async def test_snapshot_of_a_camera_that_refuses_gets_its_picture(self):
+    camera = FakePrinterCamera()
+    camera.awake = False
+    camera.refuses_when_off = True
+    wake, calls = self._waker(camera)
+    async with _running(camera, retry_initial_seconds=30, wake_camera=wake) as mux:
+      assert await mux.latest_frame(wait_seconds=2) is not None
+      assert len(calls) == 1
+
+  @pytest.mark.asyncio
+  async def test_refusal_that_switching_on_does_not_cure_backs_off(self):
+    # A full printer gives the same answer, and no command frees a place.
+    camera = FakePrinterCamera(behavior=REFUSE)
+    wake, calls = self._waker(camera, works=False)
+    async with (
+      _running(camera, retry_initial_seconds=30, wake_camera=wake) as mux,
+      mux.viewer(),
+    ):
+      await wait_until(
+        lambda: mux.stats()['state'] == 'waiting_to_retry', message='the backoff'
+      )
+      await asyncio.sleep(0.1)
+      # One try at once after the first wake, then the normal waits.
+      assert camera.connections_opened == 2
+      assert mux.stats()['reconnects'] == 1
+
+  @pytest.mark.asyncio
+  async def test_keeps_trying_to_switch_on_while_refused(self):
+    camera = FakePrinterCamera(behavior=REFUSE)
+    wake, calls = self._waker(camera, works=False)
+    async with (
+      _running(camera, wake_camera=wake) as mux,
+      mux.viewer() as viewer,
+    ):
+      await wait_until(lambda: len(calls) >= 4, message='four wakes')
+      # At most one per attempt: the retry waits set the pace.
+      assert len(calls) <= camera.connections_opened
+      camera.behavior = STREAM
+      async with asyncio.timeout(2):
+        await viewer.next_frame()
+
+  @pytest.mark.asyncio
+  async def test_wake_that_was_not_acknowledged_waits_before_retrying(self):
+    camera = FakePrinterCamera(behavior=REFUSE)
+    calls = []
+
+    async def wake() -> bool:
+      calls.append(1)
+      return False
+
+    async with (
+      _running(camera, retry_initial_seconds=30, wake_camera=wake) as mux,
+      mux.viewer(),
+    ):
+      await wait_until(
+        lambda: mux.stats()['state'] == 'waiting_to_retry', message='the backoff'
+      )
+      assert camera.connections_opened == 1
+      assert calls == [1]
 
   @pytest.mark.asyncio
   async def test_says_whether_it_can_wake_the_camera(self):

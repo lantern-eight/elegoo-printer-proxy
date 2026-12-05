@@ -68,6 +68,10 @@ class CameraStreamError(Exception):
   '''The printer's camera stream could not be read as MJPEG.'''
 
 
+class CameraRefusedError(CameraStreamError):
+  '''The printer answered the stream request with an HTTP error.'''
+
+
 class TooManyViewersError(Exception):
   '''The mux already serves as many viewers as it allows.'''
 
@@ -304,11 +308,12 @@ class CameraMux:
       if it is newer than this; otherwise it waits for the next one.
     max_frame_bytes: larger frames are treated as a broken stream.
     max_viewers: viewers beyond this are refused, to protect the host.
-    wake_camera: switches the printer's camera on (see cc1_camera). Called
-      when the printer connection has been open and quiet for
-      `wake_after_seconds` and someone has looked in that time, at most
-      once per connection, so repeats follow the reconnect schedule. None
-      for a printer whose camera is always on.
+    wake_camera: switches the printer's camera on (see cc1_camera) and
+      returns whether the printer acknowledged. Called when someone is
+      looking and the printer either refuses the stream or leaves the
+      connection open and quiet for `wake_after_seconds`. At most once per
+      connection, so repeats follow the reconnect schedule. None for a
+      printer whose camera is always on.
     wake_after_seconds: shorter than a snapshot's default wait, so the
       first snapshot of a camera that is off still gets its picture.
     '''
@@ -334,6 +339,8 @@ class CameraMux:
     self._last_activity_at = 0.0
     # When a viewer last joined or left.
     self._last_viewer_at = 0.0
+    # True from a refused stream request until the next frame.
+    self._refused_since_last_frame = False
 
     self._state = STATE_IDLE
     self._latest: Frame | None = None
@@ -527,6 +534,10 @@ class CameraMux:
           reason = 'the printer closed the stream'
         except TimeoutError:
           reason = 'the printer did not answer in time'
+        except CameraRefusedError as error:
+          reason = str(error)
+          if await self._wake_after_refusal(reason):
+            continue
         except (aiohttp.ClientError, OSError, CameraStreamError) as error:
           reason = str(error) or type(error).__name__
 
@@ -557,7 +568,7 @@ class CameraMux:
       response = await self._session.get(self._upstream_url)
     async with response:
       if response.status != 200:
-        raise CameraStreamError(f'the printer answered HTTP {response.status}')
+        raise CameraRefusedError(f'the printer answered HTTP {response.status}')
       if not response.content_type.startswith('multipart/'):
         raise CameraStreamError(
           f'the printer answered {response.content_type}, not an MJPEG stream'
@@ -619,10 +630,36 @@ class CameraMux:
       'Camera: connected but no picture for %gs; switching the camera on',
       self._wake_after_seconds,
     )
+    await self._call_wake()
+
+  async def _wake_after_refusal(self, reason: str) -> bool:
+    '''Switch the camera on after the printer refused the stream.
+
+    A CC1 whose camera was switched off refuses the stream with the same
+    answer it gives a fifth viewer, so the two cannot be told apart from
+    here. Switching on a camera that is already on changes nothing, so it
+    is tried on every refusal while someone is watching.
+
+    True means connect again at once: the printer acknowledged, and this
+    is the first refusal since the last picture. After that the normal
+    retry waits apply, so a full printer is not hammered.
+    '''
+    if self._wake_camera is None or self._viewer_count == 0:
+      return False
+    first_refusal = not self._refused_since_last_frame
+    self._refused_since_last_frame = True
+    logger.info('Camera: %s; switching the camera on', reason)
+    acknowledged = await self._call_wake()
+    return bool(acknowledged) and first_refusal
+
+  async def _call_wake(self) -> object:
+    '''Run wake_camera; a failure there must never stop the reader.'''
+    assert self._wake_camera is not None
     try:
-      await self._wake_camera()
+      return await self._wake_camera()
     except Exception:
       logger.exception('Camera: switching the camera on failed')
+      return None
 
   async def _publish(self, jpeg: bytes) -> None:
     self._frame_count += 1
@@ -631,5 +668,6 @@ class CameraMux:
     if self._state != STATE_STREAMING:
       self._state = STATE_STREAMING
       self._backoff.reset()
+      self._refused_since_last_frame = False
     async with self._frame_ready:
       self._frame_ready.notify_all()

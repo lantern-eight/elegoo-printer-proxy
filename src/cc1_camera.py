@@ -1,9 +1,16 @@
 '''Switching the CC1's camera on.
 
-The CC1's camera is off after power-on. Its camera port accepts
-connections and answers `200`, but sends no frames until a client sends
-the camera switch over SDCP (Cmd 386, `Enable: 1`). Frames then start on
-the connections that are already open. Measured on firmware V1.4.49.
+The CC1's camera can be off, and it shows in two ways (measured on
+firmware V1.4.49):
+
+  • After power-on the camera port accepts connections and answers `200`,
+    but sends no frames. Once switched on, frames start on the connections
+    that are already open.
+  • After a client switched it off, the camera port answers `500` with the
+    body `camera not ready`, which is also what a fifth viewer gets.
+
+Either way it stays off until a client sends the camera switch over SDCP
+(Cmd 386, `Enable: 1`).
 
 The slicer and Home Assistant send that command when someone opens a
 camera view. A detector reading the shared stream never does, so after a
