@@ -20,6 +20,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 
+## [2.1.0] - 2026-12-05
+
+### Added
+
+- **Camera sharing**, on by default for both printers. The printers allow four
+  camera connections (measured on the CC1 and the CC2). The proxy now holds one
+  and serves every viewer from it on the camera port (8080), so Home Assistant
+  dashboards, the slicer, and a detector no longer compete for them.
+  - The printer connection opens with the first viewer and closes 60 seconds
+    after the last one leaves. `CAMERA_IDLE_CLOSE` sets the seconds, or `never`.
+  - If the printer goes quiet for 30 seconds, drops, or refuses the connection,
+    the proxy reconnects, waiting 2 seconds and then twice as long each time, up
+    to 10 minutes. Viewers stay connected and the picture resumes by itself.
+  - CC1: the camera address the printer hands out (`VideoUrl`) is rewritten to the
+    proxy's, so the slicer and a Home Assistant entry added by the proxy's IP
+    watch the shared stream. Needs `ADVERTISE_IP`.
+  - CC1: a client closing its camera view no longer freezes everyone else's. The
+    relay turns the "camera off" command (`Cmd 386`, `Enable: 0`) into "on" while
+    the shared connection is open.
+  - `CAMERA_SHARING=false` turns all of it off and restores the plain pass-through.
+- `GET /api/camera/snapshot` returns the newest camera frame as a JPEG, from the
+  shared connection. Meant for detectors and anything else that polls.
+- `GET /api/health` reports the camera: state, viewers, frames, reconnects, and the
+  age of the last frame.
+
+### Changed
+
+- The camera port (8080) answers with the shared stream on every path, instead of
+  relaying bytes to the printer's port 8080. On a CC1 that port was closed, so it
+  did nothing before.
+- CC1 clients that connect through the proxy are now sent to the proxy for the
+  camera (see above). The proxy has to be reachable on `CAMERA_PORT` under the
+  same port number; the example compose file already publishes it.
+- Large responses passed through from the printer (G-code downloads, time-lapse
+  videos; anything over 1 MiB) are streamed instead of being read into memory
+  first. Home Assistant can read whole G-code files through the CC1 proxy.
+- `STORE_GCODE` must be `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`). A
+  value that is none of these used to count as `false`; it now stops the proxy at
+  startup with a message, like the other settings do.
+
+
 ## [2.0.1] - 2026-11-07
 
 ### Fixed

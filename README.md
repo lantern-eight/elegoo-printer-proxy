@@ -1,36 +1,48 @@
 # Elegoo Printer Proxy
 
-A lightweight local-network reverse proxy that sits between **ElegooSlicer** and
-**Elegoo Centauri Carbon** printers, transparently capturing every G-code file at
-upload time. Supports any mix of **CC1** (Centauri Carbon) and **CC2**
-(Centauri Carbon 2) printers — one proxy instance per printer.
+A lightweight local-network proxy that sits between **Elegoo Centauri Carbon**
+printers and their clients: ElegooSlicer, Home Assistant, and anything else that
+watches the camera. It does two jobs:
+
+- **Shares the camera.** The printers allow four camera connections. The proxy
+  opens one and serves every viewer from it.
+- **Captures G-code.** It saves the per-slot filament data of every G-code file as
+  the slicer uploads it.
+
+Supports any mix of **CC1** (Centauri Carbon) and **CC2** (Centauri Carbon 2)
+printers, one proxy instance per printer.
 
 ## Why?
 
+### The camera stops at four viewers
+
+Both printers refuse the fifth camera connection (measured, see
+[Camera Sharing](#camera-sharing)). The connections go quickly: Home Assistant
+opens one for every dashboard that shows the camera and one for every snapshot,
+the slicer's Device page opens one, and anything that watches a print all day
+(failure detection, a time-lapse recorder) holds one for good. Whoever comes fifth
+gets no picture.
+
+Through the proxy the printer sees one camera connection, however many viewers
+there are.
+
+### Per-slot filament data
+
 Printers' Canvas (AMS) systems report only a *total* filament usage value to network
 clients. The **per-slot breakdown** (how much each spool contributed) exists only inside
-the G-code file, and printers don't expose a way to retrieve a file after it's been
-sent.
+the G-code file.
 
-This proxy solves that by saving a copy of every G-code file as it passes through,
-enabling per-spool filament tracking with Home Assistant + Spoolman.
+The proxy saves a copy of every G-code file's metadata as it passes through,
+enabling per-spool filament tracking with Home Assistant + Spoolman. It is one IP
+change in the slicer: the proxy forwards all traffic to the printer, so the
+slicer's Device page (controls, camera, file list) works normally.
 
-### Why not just download the file from the printer?
-
-Stock firmware stores G-code internally (e.g. `/opt/usr/gcode` on the CC2) but
-exposes no mechanism to retrieve file content over the network.
-
-Flashing [OpenCentauri][opencentauri] firmware is an option that works. This proxy
-solution is for anyone who may not want to flash a new firmware.
-
-A reverse proxy is a straightforward solution: one IP change in the slicer, forward
-all traffic to the printer, save a copy of the G-code file, set and forget. Because
-this forwards all traffic to the printer, the slicer's Device page (controls, camera,
-file list) works normally.
-
-> **Note:** This is a workaround while Elegoo does not expose per-filament variables
-> or allow G-code download from the printer. If Elegoo adds either of those in a
-> future firmware or API, this proxy will no longer be needed.
+> **Note:** When this proxy was written there was no known way to read a file back
+> from a printer on stock firmware. There is one: the CC2 serves stored files at
+> `GET /download` on port 80, and the CC1 at `GET /local/<name>` on port 3030. A
+> Home Assistant setup that reads the G-code from the printer after a print does
+> not need the capture half of this proxy. Capture stays for setups that use it,
+> and camera sharing works with or without it.
 
 ## How It Works
 
@@ -40,6 +52,10 @@ ElegooSlicer ──upload──▶ Proxy ──forward──▶ Printer
                            ├── parse G-code head/tail (~68 KB)
                            └── save JSON metadata to gcode-archive/
                               (optionally keep full .gcode file)
+
+Slicer ────────┐
+Home Assistant ├──▶ Proxy ──one camera connection──▶ Printer
+Detector ──────┘
 ```
 
 Each printer type speaks a different protocol, so the proxy starts different
@@ -52,7 +68,7 @@ services depending on `PRINTER_TYPE`:
 | 80   | HTTP     | Intercepts `PUT /upload`, saves metadata, forwards to printer. Also serves the REST API (`/api/*`). |
 | 1883 | MQTT     | Transparent TCP pass-through (used by the slicer's C++ library) |
 | 9001 | MQTT-WS  | Transparent TCP pass-through (MQTT over WebSocket, used by the Device page's JS) |
-| 8080 | MJPEG    | Transparent TCP pass-through (camera stream) |
+| 8080 | MJPEG    | Shared camera stream: one connection to the printer, any number of viewers. See [Camera Sharing](#camera-sharing). |
 
 The CC2 exposes MQTT on two ports: 1883 (TCP, used by the slicer's C++ elegoo-link
 library) and 9001 (WebSocket, used by the Device page's bundled JavaScript). Both
@@ -62,10 +78,10 @@ must be proxied for full functionality.
 
 | Port | Protocol | Behavior |
 |------|----------|----------|
-| 3030 | WS + HTTP | Relays the SDCP WebSocket (status, controls) and intercepts multipart `POST /uploadFile/upload` chunks. Rewrites `MainboardIP` in relayed frames to the proxy's own address. |
+| 3030 | WS + HTTP | Relays the SDCP WebSocket (status, controls) and intercepts multipart `POST /uploadFile/upload` chunks. Rewrites `MainboardIP` and the camera address (`VideoUrl`) in relayed frames to the proxy's own. Large downloads (G-code, time-lapse) are streamed, not held in memory. |
 | 3000/udp | SDCP discovery | Forwards discovery probes to the printer and rewrites `MainboardIP` in the reply, so the slicer routes uploads through the proxy. Requires `ADVERTISE_IP`. |
 | 80   | HTTP     | Intercepts multipart `POST /uploadFile/upload` chunks. Also serves the REST API (`/api/*`), rewrites `MainboardIP` in passed-through responses, and forwards everything else to the printer. |
-| 8080 | MJPEG    | Transparent TCP pass-through. Closed on CC1 firmware V1.4.46 — kept for older/future firmware, harmless when unused. |
+| 8080 | MJPEG    | Shared camera stream. The printer's own camera is on port 3031; the proxy fetches it from there and tells clients to come here instead. See [Camera Sharing](#camera-sharing). |
 
 The CC1 firmware serves its upload endpoint on **both** port 3030 (SDCP) and
 port 80 (its web UI port). ElegooSlicer uploads on port 80: it builds the
@@ -83,10 +99,10 @@ WebSocket to the proxy but sends uploads straight to the printer, bypassing
 capture. `ADVERTISE_IP` tells the proxy which address to present as the
 printer's.
 
-**Video streams stay direct by design.** The printer hands clients a stream
-URL embedding its real address (port 3031), and the proxy leaves that URL
-untouched. Camera views in the slicer and Home Assistant connect directly to the
-printer.
+**The camera address is rewritten too.** The printer hands clients a stream URL
+embedding its real address (`VideoUrl`, port 3031). With camera sharing on, the
+proxy replaces it with its own, so the slicer and Home Assistant watch the shared
+stream. See [Camera Sharing](#camera-sharing).
 
 ### CC2 Upload Protocol
 
@@ -107,6 +123,90 @@ UUID, byte offset, total size, and MD5. The proxy reassembles chunks by UUID,
 forwards each request to the printer verbatim, and archives the file once the
 printer confirms the final chunk. ElegooSlicer sends these POSTs to port 80;
 the printer also accepts them on port 3030, and the proxy captures on both.
+
+## Camera Sharing
+
+Both printers serve the camera as MJPEG over HTTP, and both stop at four
+connections. Measured on 2026-12-05 (CC2 firmware 02.01.01.13, CC1 firmware
+V1.4.49):
+
+| | CC2 | CC1 |
+|---|---|---|
+| Stream | `http://<printer>:8080/?action=stream` | `http://<printer>:3031/video` |
+| Connections allowed | 4 | 4 |
+| What the fifth gets | Connection reset | `HTTP 500`, then an open socket with no picture |
+| Frames | About 20 a second, about 34 KB each | About 10 a second, about 42 KB each |
+
+The proxy keeps **one** connection to the printer's camera and serves every viewer
+from it:
+
+- **Opened when needed.** The first viewer opens the printer connection. It closes
+  60 seconds after the last viewer leaves (`CAMERA_IDLE_CLOSE`), so an unwatched
+  printer is left alone.
+- **Whole frames, newest first.** Each viewer is sent the newest complete frame. A
+  slow viewer skips frames; it never slows the others down.
+- **Recovers by itself.** If the printer sends nothing for 30 seconds, drops the
+  connection, or refuses it (someone else holds all four), the proxy reconnects.
+  It waits 2 seconds, then twice as long each time, up to 10 minutes. Viewers stay
+  connected throughout and the picture resumes when the printer's does.
+- **Up to 32 viewers.** The next one gets `503`.
+
+### Where to point each client
+
+| Client | CC2 | CC1 |
+|---|---|---|
+| Browser, a detector, any MJPEG client | `http://<proxy-ip>:8080/` | `http://<proxy-ip>:8080/` |
+| Single frames | `http://<proxy-ip>/api/camera/snapshot` | `http://<proxy-ip>/api/camera/snapshot` |
+| Home Assistant | Set **Proxy Host** to the proxy's IP | Add the printer by the proxy's IP |
+| ElegooSlicer | Stays direct to the printer (one of the four) | Shared, nothing to set |
+
+The stream is served on every path of the camera port, so the printer's own URLs
+(`/?action=stream`, `/video`) work against the proxy unchanged.
+
+For anything that only needs a picture now and then, use the snapshot endpoint
+(see [REST API](#rest-api)). It is served from the same shared connection, so
+polling it adds nothing on the printer.
+
+```bash
+curl -o frame.jpg http://<proxy-ip>/api/camera/snapshot   # one frame
+curl http://<proxy-ip>/api/health                         # camera state and viewers
+```
+
+To watch the stream, open `http://<proxy-ip>:8080/` in a browser.
+
+### CC2: the slicer stays direct
+
+The CC2 gives the slicer its camera address inside the MQTT connection, which the
+proxy passes through untouched. The slicer's Device page therefore still connects
+to the printer itself and uses one of the four connections. Everything else can
+share the proxy's one.
+
+### CC1: two rewrites in the relay
+
+Both happen in the SDCP relay on port 3030, and both need `ADVERTISE_IP`.
+
+- **Camera address.** The printer gives clients its camera address as `VideoUrl`.
+  The relay replaces it with `<ADVERTISE_IP>:<CAMERA_PORT>/video`. Clients use that
+  address as given, port included, so `CAMERA_PORT` has to be published on the same
+  port number (the example compose file does this).
+- **Camera off.** The CC1 has one camera switch for everybody: when any client
+  closes its camera view it tells the printer to stop (`Cmd 386`, `Enable: 0`),
+  which freezes every other viewer. While the proxy's connection to the camera is
+  open, the relay sends `Enable: 1` in its place. This only covers clients that
+  connect through the proxy.
+
+### Turning it off
+
+`CAMERA_SHARING=false` restores the behavior before v2.1.0: the camera port is a
+plain TCP pass-through to the printer's port 8080 (each viewer is a printer
+connection on the CC2; closed on the CC1), `VideoUrl` is left alone, and the
+snapshot endpoint answers `404`.
+
+### Credit
+
+The CC1's shared camera switch and its viewer limit were first written up in
+[pycentauri][pycentauri]'s protocol notes, which also has its own MJPEG
+broadcaster. The code here was written separately.
 
 ## One IP per printer
 
@@ -265,14 +365,19 @@ Each container reads its settings from its env file (`.env.cc1` / `.env.cc2`):
 | `MQTT_WS_PORT` | `9001` | Proxy MQTT-over-WebSocket listen port (CC2 Device page JS) |
 | `WS_PORT` | `3030` | Proxy WebSocket/SDCP listen port (CC1 control + uploads) |
 | `DISCOVERY_PORT` | `3000` | Proxy UDP discovery relay listen port (CC1) |
-| `ADVERTISE_IP` | *(unset)* | The proxy's own LAN address (its dedicated per-printer IP). **Required for CC1 capture**: advertised as `MainboardIP` in discovery replies and status frames so the slicer uploads through the proxy. When unset, the slicer learns the real printer address and uploads bypass the proxy. |
-| `CAMERA_PORT` | `8080` | Proxy camera listen port |
+| `ADVERTISE_IP` | *(unset)* | The proxy's own LAN address (its dedicated per-printer IP). **Required for CC1 capture and CC1 camera sharing**: advertised as `MainboardIP` and in `VideoUrl` so the slicer uploads through the proxy and clients watch the shared camera. When unset, clients learn the real printer address and go around the proxy. |
+| `CAMERA_PORT` | `8080` | Proxy camera listen port. On a CC1 this number is also handed to clients, so publish it on the same port. |
+| `CAMERA_SHARING` | `true` | Share one printer camera connection among all viewers (see [Camera Sharing](#camera-sharing)). `false` makes the camera port a plain pass-through. |
+| `CAMERA_IDLE_CLOSE` | `60` | Seconds to keep the printer's camera connection open after the last viewer leaves. `0` closes it at once, `never` keeps it open from the first viewer on. |
 | `GCODE_DIR` | `/data/gcode` | Archive directory (inside container) |
 | `RETENTION_DAYS` | `90` | Auto-delete files older than this (0 = keep forever) |
 | `GCODE_TZ` | `UTC` | IANA timezone for file timestamps and date directories (e.g. `America/New_York`) |
 | `UPLOAD_TIMEOUT` | `300` | Seconds before an incomplete chunked upload is discarded |
 | `MAX_BODY_SIZE` | `268435456` (256 MB) | Maximum request body size in bytes. Caps single-shot uploads to prevent OOM on resource-constrained hosts. Chunked uploads send small requests regardless of total file size. Set to `0` to disable (not recommended). |
 | `STORE_GCODE` | `false` | Keep full `.gcode` files alongside JSON metadata. When `false` (default), only lightweight JSON metadata is stored and the raw G-code is discarded after parsing. |
+
+True/false settings accept `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`.
+Anything else stops the proxy at startup with a message naming the setting.
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 
 ### Non-Root Container & Port 80
@@ -288,15 +393,19 @@ for web servers and proxies — and avoids the risks of a full root container.
 
 The proxy runs on the local network with no internet connections. There is no
 authentication on the proxy, this is acceptable for LAN-only use where the proxy is not
-exposed to the internet.
+exposed to the internet. The same goes for the camera: the shared stream and the
+snapshot endpoint are as open as the printer's own camera port, to anyone who can
+reach the proxy.
 
 ## Slicer Setup
 
 - **CC2**: In the printer settings, change the printer IP from the CC2's real
   address to the CC2 proxy's IP. Controls, camera, and file list work normally.
+  The camera view connects to the printer itself (see
+  [Camera Sharing](#cc2-the-slicer-stays-direct)).
 - **CC1**: Add the printer **manually by IP**. The slicer connects over SDCP (port
   3030) through the proxy, and controls, file list, camera, and uploads all go
-  through it.
+  through it. The camera needs `ADVERTISE_IP` and camera sharing on (the default).
 
   **Do not use auto-discovery for a proxied CC1.** Discovery broadcasts reach
   the printer directly (the proxy never sees them), so the slicer records the
@@ -310,9 +419,10 @@ exposed to the internet.
 ## REST API
 
 Each proxy instance exposes a lightweight REST API on its own IP (HTTP port 80)
-for querying captured G-code metadata — the same endpoints for both printer types.
-This is how the [Elegoo Home Assistant integration][elegoo_homeassistant] retrieves
-per-slot filament data.
+for captured G-code metadata, camera snapshots, and health. The endpoints are the
+same for both printer types. This is how the
+[Elegoo Home Assistant integration][elegoo_homeassistant] retrieves per-slot
+filament data from the proxy.
 
 ### Endpoints
 
@@ -354,18 +464,72 @@ parameter is missing.
 Returns the most recently captured metadata, regardless of filename. Returns `404` if
 no files have been captured yet.
 
+**`GET /api/camera/snapshot`**
+
+Returns the newest camera frame as `image/jpeg`. It comes from the shared camera
+connection, so polling it costs the printer nothing extra. A snapshot counts as a
+viewer: it opens the printer connection if nobody is watching and keeps it open
+for `CAMERA_IDLE_CLOSE` seconds afterwards, so a poller faster than that never
+causes a reconnect.
+
+If no frame is at hand the request waits up to 5 seconds for one. `?wait=<seconds>`
+changes that (above 0, at most 30).
+
+| Status | Meaning |
+|--------|---------|
+| `200` | A JPEG, with `Cache-Control: no-store` |
+| `400` | `wait` is not a number in range |
+| `404` | Camera sharing is off (`camera_sharing_off`) |
+| `503` | No frame arrived in time (`no_camera_frame`), the viewer limit is reached (`too_many_viewers`), or the proxy is shutting down (`camera_sharing_stopped`) |
+
 **`GET /api/health`**
 
 Returns `{"status": "ok"}` with optional `printer_ip` and `printer_type` fields
-when configured. Useful for checking proxy connectivity and confirming which
-printer a proxy instance serves.
+when configured, and the camera's state. Useful for checking proxy connectivity,
+confirming which printer a proxy instance serves, and seeing camera sharing work.
+
+```json
+{
+  "status": "ok",
+  "printer_ip": "192.168.1.100",
+  "printer_type": "cc2",
+  "camera": {
+    "sharing": true,
+    "state": "streaming",
+    "viewers": 3,
+    "frames": 51234,
+    "reconnects": 0,
+    "last_frame_age_seconds": 0.04
+  }
+}
+```
+
+`state` is `idle` (nobody watching, no printer connection), `connecting`,
+`streaming`, or `waiting_to_retry` (the printer refused or went quiet).
+`viewers` counts the proxy's viewers; the printer sees one connection for all of
+them. With sharing off, `camera` is `{"sharing": false}`.
 
 ## Elegoo Home Assistant Integration
 
-Home Assistant connects **directly** to each printer (MQTT for CC2, WebSocket for
-CC1). It does not go through the proxy.
+Home Assistant can talk to each printer directly or through its proxy. Only the
+second shares the camera.
 
-The HA integration queries each proxy's REST API to get per-slot filament data:
+**Through the proxy (shares the camera):**
+
+- **CC2**: set the integration's **Proxy Host** option to the CC2 proxy's IP. MQTT,
+  uploads, and the camera then go through the proxy on the printer's usual ports.
+- **CC1**: add the printer **by the CC1 proxy's IP** instead of the printer's. The
+  proxy's rewrites send the camera to the shared stream, and file downloads from
+  the printer pass through port 3030.
+
+Home Assistant then depends on the proxy: while the proxy is down, that printer is
+unavailable in Home Assistant.
+
+**Directly:** Home Assistant connects to the printer (MQTT for CC2, WebSocket for
+CC1) and its camera views each use one of the printer's four connections. The
+per-slot filament lookup below works either way.
+
+**Per-slot filament data from the proxy:**
 
 1. A print starts — HA learns the filename from the printer.
 2. HA calls `GET /api/filament?filename=<name>` on that printer's proxy IP
@@ -482,7 +646,7 @@ Or manually:
 See [LICENSE](LICENSE).
 
 
-[opencentauri]: https://docs.opencentauri.cc/
+[pycentauri]: https://github.com/bjan/pycentauri
 [uv]: https://docs.astral.sh/uv/
 [cc2_protocol]: https://github.com/danielcherubini/elegoo-homeassistant/blob/main/docs/CC2_PROTOCOL.md
 [centauricarbon]: https://github.com/elegooofficial/CentauriCarbon

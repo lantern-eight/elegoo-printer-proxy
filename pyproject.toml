@@ -1,6 +1,6 @@
 [project]
 name = "elegoo-printer-proxy"
-version = "2.0.1"
+version = "2.1.0"
 description = "Local network reverse proxy that captures G-code files uploaded to Elegoo 3D printers"
 readme = "README.md"
 license = {text = "CC0-1.0"}
