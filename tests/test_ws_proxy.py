@@ -6,11 +6,15 @@ session lifecycle, and WebSocket relay wiring.
 
 from __future__ import annotations
 
+import json
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from src.cc1_upload import CC1UploadSession, parse_multipart_bytes
 from src.config import Config
@@ -317,3 +321,141 @@ class TestWSProxyLifecycle:
     assert len(proxy._capture.sessions) == 0
     assert not storage.temp_path('cc1_uuid-1').exists()
     assert not storage.temp_path('cc1_uuid-2').exists()
+
+
+# ------------------------------------------------------------------
+# Camera sharing: VideoUrl and camera-off rewrites in the relay
+# ------------------------------------------------------------------
+
+PRINTER_IP = '192.168.1.100'
+ADVERTISE_IP = '192.168.1.200'
+
+
+def _camera_mux(upstream_open: bool = True):
+  '''Stand-in for CameraMux: the relay only asks whether it is in use.'''
+  return SimpleNamespace(upstream_open=upstream_open)
+
+
+def _video_reply() -> str:
+  return json.dumps(
+    {'Data': {'Cmd': 386, 'Data': {'Ack': 0, 'VideoUrl': f'{PRINTER_IP}:3031/video'}}}
+  )
+
+
+def _video_request(enable: int) -> str:
+  return json.dumps({'Data': {'Cmd': 386, 'Data': {'Enable': enable}}})
+
+
+def _make_ws_proxy(tmp_path, *, camera_mux=None, **config_overrides) -> WSProxy:
+  config = _make_config(tmp_path, **config_overrides)
+  storage = GCodeStorage(str(tmp_path), retention_days=90)
+  return WSProxy(config, storage, camera_mux=camera_mux)
+
+
+class TestVideoUrlRewrite:
+  def test_points_clients_at_the_shared_camera(self, tmp_path):
+    proxy = _make_ws_proxy(
+      tmp_path, camera_mux=_camera_mux(), advertise_ip=ADVERTISE_IP
+    )
+    result = json.loads(proxy._rewrite_outbound(_video_reply()))
+    assert result['Data']['Data']['VideoUrl'] == f'{ADVERTISE_IP}:8080/video'
+
+  def test_follows_the_camera_port_setting(self, tmp_path):
+    proxy = _make_ws_proxy(
+      tmp_path,
+      camera_mux=_camera_mux(),
+      advertise_ip=ADVERTISE_IP,
+      camera_port=18080,
+    )
+    result = json.loads(proxy._rewrite_outbound(_video_reply()))
+    assert result['Data']['Data']['VideoUrl'] == f'{ADVERTISE_IP}:18080/video'
+
+  def test_untouched_when_camera_sharing_is_off(self, tmp_path):
+    proxy = _make_ws_proxy(tmp_path, advertise_ip=ADVERTISE_IP)
+    payload = _video_reply()
+    assert proxy._rewrite_outbound(payload) is payload
+
+  def test_untouched_without_an_advertised_address(self, tmp_path):
+    # The proxy cannot name itself, so the printer's address has to stand.
+    proxy = _make_ws_proxy(tmp_path, camera_mux=_camera_mux())
+    payload = _video_reply()
+    assert proxy._rewrite_outbound(payload) is payload
+
+  def test_mainboard_ip_is_still_rewritten_alongside(self, tmp_path):
+    proxy = _make_ws_proxy(
+      tmp_path, camera_mux=_camera_mux(), advertise_ip=ADVERTISE_IP
+    )
+    payload = json.dumps({'Data': {'MainboardIP': PRINTER_IP}})
+    result = json.loads(proxy._rewrite_outbound(payload))
+    assert result['Data']['MainboardIP'] == ADVERTISE_IP
+
+
+class TestCameraOffRewrite:
+  def test_camera_off_becomes_camera_on_while_the_camera_is_shared(self, tmp_path):
+    proxy = _make_ws_proxy(tmp_path, camera_mux=_camera_mux(upstream_open=True))
+    result = json.loads(proxy._rewrite_inbound(_video_request(0)))
+    assert result['Data']['Data']['Enable'] == 1
+
+  def test_camera_off_passes_when_nobody_uses_the_shared_camera(self, tmp_path):
+    # With the printer connection closed, "off" freezes nobody: let the
+    # camera really turn off.
+    proxy = _make_ws_proxy(tmp_path, camera_mux=_camera_mux(upstream_open=False))
+    payload = _video_request(0)
+    assert proxy._rewrite_inbound(payload) is payload
+
+  def test_camera_off_passes_when_camera_sharing_is_off(self, tmp_path):
+    proxy = _make_ws_proxy(tmp_path)
+    payload = _video_request(0)
+    assert proxy._rewrite_inbound(payload) is payload
+
+  def test_camera_on_and_other_frames_pass_untouched(self, tmp_path):
+    proxy = _make_ws_proxy(tmp_path, camera_mux=_camera_mux())
+    for payload in (_video_request(1), '{"Data": {"Cmd": 0}}', 'ping'):
+      assert proxy._rewrite_inbound(payload) is payload
+
+  def test_does_not_need_an_advertised_address(self, tmp_path):
+    # Any client behind the proxy can freeze the shared picture, whether
+    # or not its own video goes through the proxy.
+    proxy = _make_ws_proxy(tmp_path, camera_mux=_camera_mux(), advertise_ip=None)
+    result = json.loads(proxy._rewrite_inbound(_video_request(0)))
+    assert result['Data']['Data']['Enable'] == 1
+
+
+class TestRelayEndToEnd:
+  '''A real WebSocket client, the relay, and a fake printer WebSocket.'''
+
+  @pytest.mark.asyncio
+  async def test_both_rewrites_apply_to_relayed_frames(self, tmp_path):
+    received_by_printer: list[str] = []
+
+    async def printer_websocket(request: web.Request) -> web.WebSocketResponse:
+      printer_ws = web.WebSocketResponse()
+      await printer_ws.prepare(request)
+      async for message in printer_ws:
+        received_by_printer.append(message.data)
+        await printer_ws.send_str(_video_reply())
+      return printer_ws
+
+    printer_app = web.Application()
+    printer_app.router.add_get('/websocket', printer_websocket)
+
+    proxy = _make_ws_proxy(
+      tmp_path, camera_mux=_camera_mux(), advertise_ip=ADVERTISE_IP
+    )
+    proxy_app = web.Application()
+    proxy_app.router.add_route('*', '/{path_info:.*}', proxy.handle_request)
+
+    async with (
+      TestServer(printer_app) as printer,
+      TestClient(TestServer(proxy_app)) as client,
+      aiohttp.ClientSession() as session,
+    ):
+      proxy._client = session
+      proxy._printer_ws_url = str(printer.make_url('/websocket'))
+
+      async with client.ws_connect('/websocket') as slicer_ws:
+        await slicer_ws.send_str(_video_request(0))
+        reply = json.loads(await slicer_ws.receive_str(timeout=2))
+
+    assert json.loads(received_by_printer[0])['Data']['Data']['Enable'] == 1
+    assert reply['Data']['Data']['VideoUrl'] == f'{ADVERTISE_IP}:8080/video'

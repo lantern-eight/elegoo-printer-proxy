@@ -15,9 +15,10 @@ from typing import TYPE_CHECKING
 import aiohttp
 from aiohttp import web
 
+from .camera_mux import CameraMux
 from .cc1_upload import CC1UploadCapture
 from .http_proxy import forward_to_printer
-from .sdcp_rewrite import rewrite_printer_address_str
+from .sdcp_rewrite import keep_video_enabled_str, rewrite_printer_address_str
 from .storage import GCodeStorage
 
 if TYPE_CHECKING:
@@ -32,9 +33,20 @@ logger = logging.getLogger(__name__)
 
 
 class WSProxy:
-  def __init__(self, config: Config, storage: GCodeStorage) -> None:
+  def __init__(
+    self,
+    config: Config,
+    storage: GCodeStorage,
+    camera_mux: CameraMux | None = None,
+  ) -> None:
+    '''
+    camera_mux: the shared camera, or None when camera sharing is off.
+      With it, relayed frames send clients to the shared stream and stop
+      them from switching the camera off under other viewers.
+    '''
     self._config = config
     self._storage = storage
+    self._camera_mux = camera_mux
     self._printer_ws_url = f'ws://{config.printer_ip}:{config.ws_port}/websocket'
     self._printer_http_url = f'http://{config.printer_ip}:{config.ws_port}'
     self._capture = CC1UploadCapture(storage, config.upload_timeout)
@@ -63,17 +75,36 @@ class WSProxy:
 
   def _rewrite_outbound(self, data: str) -> str:
     '''
-    Rewrite MainboardIP in printer→slicer frames to the advertised IP.
+    Point the printer's own address in printer→client frames at the proxy.
 
-    The slicer uses MainboardIP from printer payloads for follow-up
-    operations (notably uploads); without the rewrite those bypass the
-    proxy. No-op when ADVERTISE_IP is not configured.
+    Clients use MainboardIP from printer payloads for follow-up operations
+    (notably uploads); without the rewrite those bypass the proxy. With
+    camera sharing on, VideoUrl is rewritten the same way so the camera
+    comes from the shared stream. No-op when ADVERTISE_IP is not
+    configured: the proxy then has no address to offer.
     '''
     advertise_ip = self._config.advertise_ip
     printer_ip = self._config.printer_ip
-    if not advertise_ip or not printer_ip or 'MainboardIP' not in data:
+    if not advertise_ip or not printer_ip:
       return data
-    return rewrite_printer_address_str(data, printer_ip, advertise_ip)
+    camera_port = self._config.camera_port if self._camera_mux is not None else None
+    if 'MainboardIP' not in data and (camera_port is None or 'VideoUrl' not in data):
+      return data
+    return rewrite_printer_address_str(
+      data, printer_ip, advertise_ip, camera_port=camera_port
+    )
+
+  def _rewrite_inbound(self, data: str) -> str:
+    '''
+    Keep a client from switching the camera off while it is being shared.
+
+    Applies only while the mux holds the printer connection (viewers
+    attached, or the quiet period after the last one). Once that closes,
+    "camera off" passes through and the camera really turns off.
+    '''
+    if self._camera_mux is None or not self._camera_mux.upstream_open:
+      return data
+    return keep_video_enabled_str(data)
 
   # ---- request routing ----
 
@@ -98,7 +129,14 @@ class WSProxy:
         async def slicer_to_printer():
           async for message in slicer_ws:
             if message.type == aiohttp.WSMsgType.TEXT:
-              await printer_ws.send_str(message.data)
+              data = self._rewrite_inbound(message.data)
+              if data is not message.data:
+                logger.info(
+                  'WS: %s asked to switch the camera off; kept it on because '
+                  'the camera is being shared',
+                  peer,
+                )
+              await printer_ws.send_str(data)
             elif message.type == aiohttp.WSMsgType.BINARY:
               await printer_ws.send_bytes(message.data)
             elif message.type in (
