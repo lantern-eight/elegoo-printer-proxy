@@ -181,9 +181,9 @@ proxy passes through untouched. The slicer's Device page therefore still connect
 to the printer itself and uses one of the four connections. Everything else can
 share the proxy's one.
 
-### CC1: two rewrites in the relay
+### CC1: what else the proxy does
 
-Both happen in the SDCP relay on port 3030, and both need `ADVERTISE_IP`.
+The first two happen in the SDCP relay on port 3030 and need `ADVERTISE_IP`.
 
 - **Camera address.** The printer gives clients its camera address as `VideoUrl`.
   The relay replaces it with `<ADVERTISE_IP>:<CAMERA_PORT>/video`. Clients use that
@@ -194,6 +194,15 @@ Both happen in the SDCP relay on port 3030, and both need `ADVERTISE_IP`.
   which freezes every other viewer. While the proxy's connection to the camera is
   open, the relay sends `Enable: 1` in its place. This only covers clients that
   connect through the proxy.
+- **Camera on.** The CC1's camera is off after power-on: its camera port answers,
+  but sends no picture until a client switches it on (`Cmd 386`, `Enable: 1`). The
+  slicer and Home Assistant do that when someone opens a camera view. A detector
+  reading the stream never does. So when someone is looking and the printer's
+  connection has been quiet for 2 seconds, the proxy sends the command itself,
+  over a short connection of its own to the printer's port 3030. The picture
+  starts on the connection that is already open. The same thing brings the
+  picture back when a client that reaches the printer directly switches the
+  camera off.
 
 ### Turning it off
 

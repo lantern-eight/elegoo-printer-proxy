@@ -8,7 +8,9 @@ printers (see README, "Camera sharing"):
 
 It counts connections so tests can assert that many viewers share one
 printer connection, and it can misbehave on demand (stay silent, refuse
-with HTTP 500, reset, or drop mid-stream).
+with HTTP 500, reset, or drop mid-stream). Setting `awake` to False makes
+it behave like a CC1 whose camera is switched off: connections are
+accepted and answered, and no frames are sent until it is True again.
 '''
 
 from __future__ import annotations
@@ -72,6 +74,8 @@ class FakePrinterCamera:
     self.script: list[str] = []
     # Stop sending after this many frames on a connection, then close it.
     self.frames_per_connection: int | None = None
+    # False: the camera is switched off. Streams stay open and send nothing.
+    self.awake = True
     self.connections_opened = 0
     self.active_connections = 0
     self._frame_number = 0
@@ -149,6 +153,9 @@ class FakePrinterCamera:
 
     sent = 0
     while self.frames_per_connection is None or sent < self.frames_per_connection:
+      if not self.awake:
+        await asyncio.sleep(self.frame_interval)
+        continue
       self._frame_number += 1
       writer.write(
         encode_part(

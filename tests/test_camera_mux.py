@@ -633,3 +633,228 @@ class TestLifecycle:
 async def _settles(camera: FakePrinterCamera) -> bool:
   await wait_until(lambda: camera.active_connections == 0, message='connection closed')
   return True
+
+
+# ------------------------------------------------------------------
+# Switching on a camera that is off
+# ------------------------------------------------------------------
+
+
+class TestWakingTheCamera:
+  '''A CC1's camera is off after power-on: it answers and sends no frames.
+
+  Measured on firmware V1.4.49: frames start, on the connection already
+  open, as soon as a client sends the "camera on" command. The mux does not
+  know how to send it; it is given a `wake_camera` callable that does.
+  '''
+
+  @staticmethod
+  def _waker(camera: FakePrinterCamera, *, works: bool = True):
+    calls = []
+
+    async def wake() -> None:
+      calls.append(camera.connections_opened)
+      if works:
+        camera.awake = True
+
+    return wake, calls
+
+  @pytest.mark.asyncio
+  async def test_camera_that_is_off_is_switched_on(self):
+    camera = FakePrinterCamera()
+    camera.awake = False
+    wake, calls = self._waker(camera)
+    async with (
+      _running(
+        camera, silence_seconds=30, wake_camera=wake, wake_after_seconds=0.03
+      ) as mux,
+      mux.viewer() as viewer,
+    ):
+      async with asyncio.timeout(2):
+        await viewer.next_frame()
+      assert len(calls) == 1
+      # The picture starts on the connection that was already open.
+      assert camera.connections_opened == 1
+      assert mux.stats()['reconnects'] == 0
+
+  @pytest.mark.asyncio
+  async def test_camera_that_is_sending_is_left_alone(self):
+    camera = FakePrinterCamera()
+    wake, calls = self._waker(camera)
+    async with (
+      _running(camera, wake_camera=wake, wake_after_seconds=0.03) as mux,
+      mux.viewer() as viewer,
+    ):
+      async with asyncio.timeout(2):
+        for _ in range(30):
+          await viewer.next_frame()
+      assert calls == []
+
+  @pytest.mark.asyncio
+  async def test_camera_switched_off_while_streaming_is_switched_back_on(self):
+    # A client that reaches the printer directly can still switch it off.
+    camera = FakePrinterCamera()
+    wake, calls = self._waker(camera)
+    async with (
+      _running(
+        camera, silence_seconds=30, wake_camera=wake, wake_after_seconds=0.03
+      ) as mux,
+      mux.viewer() as viewer,
+    ):
+      async with asyncio.timeout(2):
+        await viewer.next_frame()
+      camera.awake = False
+      await wait_until(lambda: len(calls) == 1, message='the wake')
+      async with asyncio.timeout(2):
+        await viewer.next_frame()
+        await viewer.next_frame()
+      assert camera.connections_opened == 1
+
+  @pytest.mark.asyncio
+  async def test_asks_once_per_connection(self):
+    camera = FakePrinterCamera()
+    camera.awake = False
+    wake, calls = self._waker(camera, works=False)
+    async with (
+      _running(
+        camera, silence_seconds=30, wake_camera=wake, wake_after_seconds=0.02
+      ) as mux,
+      mux.viewer(),
+    ):
+      await wait_until(lambda: len(calls) == 1, message='the wake')
+      await asyncio.sleep(0.2)
+      assert len(calls) == 1
+
+  @pytest.mark.asyncio
+  async def test_asks_again_on_the_next_connection(self):
+    camera = FakePrinterCamera()
+    camera.awake = False
+    wake, calls = self._waker(camera, works=False)
+    async with (
+      _running(
+        camera, silence_seconds=0.1, wake_camera=wake, wake_after_seconds=0.02
+      ) as mux,
+      mux.viewer(),
+    ):
+      await wait_until(lambda: len(calls) >= 3, message='three wakes')
+      # One per connection, each on a connection of its own.
+      assert calls == sorted(set(calls))
+
+  @pytest.mark.asyncio
+  async def test_wake_that_fails_does_not_stop_the_stream(self):
+    camera = FakePrinterCamera()
+    camera.awake = False
+    calls = []
+
+    async def wake() -> None:
+      calls.append(1)
+      raise RuntimeError('the printer would not listen')
+
+    async with (
+      _running(
+        camera, silence_seconds=30, wake_camera=wake, wake_after_seconds=0.02
+      ) as mux,
+      mux.viewer() as viewer,
+    ):
+      await wait_until(lambda: len(calls) == 1, message='the wake')
+      camera.awake = True  # someone else switches it on
+      async with asyncio.timeout(2):
+        await viewer.next_frame()
+
+  @pytest.mark.asyncio
+  async def test_nobody_watching_means_the_camera_is_left_off(self):
+    camera = FakePrinterCamera()
+    wake, calls = self._waker(camera)
+    async with _running(
+      camera,
+      idle_close_seconds=30,
+      silence_seconds=30,
+      fresh_frame_seconds=0.01,
+      wake_camera=wake,
+      wake_after_seconds=0.02,
+    ) as mux:
+      async with mux.viewer() as viewer, asyncio.timeout(2):
+        await viewer.next_frame()
+      await asyncio.sleep(0.05)  # frames keep arriving after the viewer left
+      camera.awake = False
+      await asyncio.sleep(0.2)
+      assert calls == []
+      # The next viewer brings it back.
+      async with mux.viewer() as viewer, asyncio.timeout(2):
+        await viewer.next_frame()
+      assert len(calls) == 1
+
+  @pytest.mark.asyncio
+  async def test_snapshot_of_a_camera_that_is_off_gets_its_picture(self):
+    camera = FakePrinterCamera()
+    camera.awake = False
+    wake, calls = self._waker(camera)
+    async with _running(
+      camera, silence_seconds=30, wake_camera=wake, wake_after_seconds=0.03
+    ) as mux:
+      frame = await mux.latest_frame(wait_seconds=2)
+      assert frame is not None
+      assert len(calls) == 1
+
+  @pytest.mark.asyncio
+  async def test_short_look_that_gave_up_still_switches_the_camera_on(self):
+    # A detector polling with a short wait leaves before the wake is due.
+    # Without this its every poll would time out, for as long as it polls.
+    camera = FakePrinterCamera()
+    camera.awake = False
+    wake, calls = self._waker(camera)
+    async with _running(
+      camera,
+      idle_close_seconds=30,
+      silence_seconds=30,
+      wake_camera=wake,
+      wake_after_seconds=0.1,
+    ) as mux:
+      assert await mux.latest_frame(wait_seconds=0.01) is None
+      assert calls == []
+      await wait_until(lambda: len(calls) == 1, message='the wake')
+      assert await mux.latest_frame(wait_seconds=2) is not None
+
+  @pytest.mark.asyncio
+  async def test_says_whether_it_can_wake_the_camera(self):
+    camera = FakePrinterCamera()
+    wake, _calls = self._waker(camera)
+    async with _running(camera, wake_camera=wake) as mux:
+      assert mux.wakes_camera is True
+    async with _running(FakePrinterCamera()) as mux:
+      assert mux.wakes_camera is False
+
+
+class TestFailureReasons:
+  @pytest.mark.asyncio
+  async def test_silence_is_reported_as_silence(self, caplog):
+    camera = FakePrinterCamera(behavior=SILENT)
+    async with _running(camera, silence_seconds=0.05) as mux, mux.viewer():
+      await wait_until(lambda: mux.stats()['reconnects'] >= 1, message='a retry')
+    assert 'no frame for 0.05s' in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_printer_that_does_not_answer_is_not_reported_as_silence(self, caplog):
+    # The fake accepts the connection and never answers the request.
+    async def hold(reader, writer):
+      await reader.read()
+      writer.close()
+
+    server = await asyncio.start_server(hold, '127.0.0.1', 0)
+    port = server.sockets[0].getsockname()[1]
+    mux = CameraMux(
+      f'http://127.0.0.1:{port}/video',
+      silence_seconds=30,
+      retry_initial_seconds=0.01,
+      connect_timeout_seconds=0.05,
+    )
+    await mux.start()
+    try:
+      async with mux.viewer():
+        await wait_until(lambda: mux.stats()['reconnects'] >= 1, message='a retry')
+    finally:
+      await mux.stop()
+      server.close()
+      await server.wait_closed()
+    assert 'did not answer' in caplog.text
+    assert 'no frame for' not in caplog.text

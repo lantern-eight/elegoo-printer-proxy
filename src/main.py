@@ -33,6 +33,7 @@ from aiohttp import web
 from .api import API
 from .camera_mux import CameraMux, printer_camera_url
 from .camera_server import CameraServer
+from .cc1_camera import CC1CameraSwitch
 from .config import Config
 from .http_proxy import HTTPProxy
 from .storage import GCodeStorage
@@ -53,9 +54,16 @@ def create_camera_mux(config: Config, printer_type: str) -> CameraMux | None:
   '''The shared camera for this printer, or None when sharing is turned off.'''
   if not config.camera_sharing:
     return None
+  wake_camera = None
+  if printer_type == 'cc1':
+    # The CC1's camera is off after power-on until a client switches it on.
+    wake_camera = CC1CameraSwitch(
+      config.printer_ip or '', websocket_port=config.ws_port
+    ).switch_on
   return CameraMux(
     printer_camera_url(printer_type, config.printer_ip or ''),
     idle_close_seconds=config.camera_idle_close,
+    wake_camera=wake_camera,
   )
 
 

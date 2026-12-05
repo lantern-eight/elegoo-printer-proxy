@@ -27,7 +27,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 import aiohttp
@@ -283,6 +283,8 @@ class CameraMux:
     fresh_frame_seconds: float = 2.0,
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
     max_viewers: int = 32,
+    wake_camera: Callable[[], Awaitable[object]] | None = None,
+    wake_after_seconds: float = 2.0,
   ) -> None:
     '''
     upstream_url: the printer's MJPEG stream (see printer_camera_url).
@@ -296,11 +298,19 @@ class CameraMux:
       wait triggers an immediate attempt, at most once per this interval,
       so a person opening the camera is not left waiting out a ten-minute
       backoff, and a polling client still cannot hammer the printer.
-    connect_timeout_seconds: how long to wait for the printer to accept.
+    connect_timeout_seconds: how long to wait for the printer to accept the
+      connection and answer the request.
     fresh_frame_seconds: a new viewer is shown the last frame straight away
       if it is newer than this; otherwise it waits for the next one.
     max_frame_bytes: larger frames are treated as a broken stream.
     max_viewers: viewers beyond this are refused, to protect the host.
+    wake_camera: switches the printer's camera on (see cc1_camera). Called
+      when the printer connection has been open and quiet for
+      `wake_after_seconds` and someone has looked in that time, at most
+      once per connection, so repeats follow the reconnect schedule. None
+      for a printer whose camera is always on.
+    wake_after_seconds: shorter than a snapshot's default wait, so the
+      first snapshot of a camera that is off still gets its picture.
     '''
     self._upstream_url = upstream_url
     self._idle_close_seconds = idle_close_seconds
@@ -310,6 +320,8 @@ class CameraMux:
     self._fresh_frame_seconds = fresh_frame_seconds
     self._max_frame_bytes = max_frame_bytes
     self._max_viewers = max_viewers
+    self._wake_camera = wake_camera
+    self._wake_after_seconds = wake_after_seconds
     self._backoff = RetryBackoff(retry_initial_seconds, retry_max_seconds)
 
     self._session: aiohttp.ClientSession | None = None
@@ -318,6 +330,10 @@ class CameraMux:
     self._frame_ready = asyncio.Condition()
     self._retry_now = asyncio.Event()
     self._last_attempt_at = 0.0
+    # When the printer connection last showed life: it opened, or sent a frame.
+    self._last_activity_at = 0.0
+    # When a viewer last joined or left.
+    self._last_viewer_at = 0.0
 
     self._state = STATE_IDLE
     self._latest: Frame | None = None
@@ -362,6 +378,7 @@ class CameraMux:
       raise TooManyViewersError(f'already serving {self._max_viewers} viewers')
 
     self._viewer_count += 1
+    self._last_viewer_at = time.monotonic()
     self._cancel_idle_timer()
     self._ensure_reader()
     self._hurry_retry()
@@ -369,6 +386,7 @@ class CameraMux:
       yield Viewer(self, self._starting_sequence())
     finally:
       self._viewer_count -= 1
+      self._last_viewer_at = time.monotonic()
       if self._viewer_count == 0:
         self._start_idle_timer()
 
@@ -432,6 +450,11 @@ class CameraMux:
     This includes the quiet period after the last viewer leaves.
     '''
     return self._reader_task is not None and not self._reader_task.done()
+
+  @property
+  def wakes_camera(self) -> bool:
+    '''True if this mux switches the printer's camera on when it is off.'''
+    return self._wake_camera is not None
 
   def stats(self) -> dict:
     '''A snapshot of the mux for /api/health.'''
@@ -503,7 +526,7 @@ class CameraMux:
           await self._read_stream()
           reason = 'the printer closed the stream'
         except TimeoutError:
-          reason = f'no frame for {self._silence_seconds:g}s'
+          reason = 'the printer did not answer in time'
         except (aiohttp.ClientError, OSError, CameraStreamError) as error:
           reason = str(error) or type(error).__name__
 
@@ -526,10 +549,13 @@ class CameraMux:
   async def _read_stream(self) -> None:
     '''One printer connection: publish its frames until it ends or goes quiet.
 
-    Raises TimeoutError after `silence_seconds` without a complete frame.
+    Raises CameraStreamError after `silence_seconds` without a complete
+    frame, and TimeoutError if the printer does not answer the request.
     '''
     assert self._session is not None
-    async with self._session.get(self._upstream_url) as response:
+    async with asyncio.timeout(self._connect_timeout_seconds):
+      response = await self._session.get(self._upstream_url)
+    async with response:
       if response.status != 200:
         raise CameraStreamError(f'the printer answered HTTP {response.status}')
       if not response.content_type.startswith('multipart/'):
@@ -537,21 +563,71 @@ class CameraMux:
           f'the printer answered {response.content_type}, not an MJPEG stream'
         )
       logger.info('Camera: connected to %s', self._upstream_url)
+      self._last_activity_at = time.monotonic()
       frames = read_frames(
         response.content.iter_any(), max_frame_bytes=self._max_frame_bytes
       )
-      async with contextlib.aclosing(frames):
+      async with contextlib.aclosing(frames), self._waking_when_quiet():
         while True:
           try:
             async with asyncio.timeout(self._silence_seconds):
               jpeg = await anext(frames)
           except StopAsyncIteration:
             return
+          except TimeoutError:
+            raise CameraStreamError(
+              f'no frame for {self._silence_seconds:g}s'
+            ) from None
           await self._publish(jpeg)
+
+  @contextlib.asynccontextmanager
+  async def _waking_when_quiet(self) -> AsyncIterator[None]:
+    '''While the body runs, watch this printer connection for quiet.'''
+    if self._wake_camera is None:
+      yield
+      return
+    watcher = asyncio.create_task(self._wake_when_quiet(), name='camera-mux-waker')
+    try:
+      yield
+    finally:
+      watcher.cancel()
+      await asyncio.gather(watcher, return_exceptions=True)
+
+  async def _wake_when_quiet(self) -> None:
+    '''Switch the camera on, once, if this connection goes quiet while watched.
+
+    A camera that is off looks like this from here: the connection is open
+    and nothing arrives. Frames resume on the same connection once it is on.
+
+    "Watched" includes a viewer that has already given up: a snapshot that
+    waited a second and left still means someone wants the picture. With
+    nobody looking since the last frame, the camera is left as it is.
+    '''
+    assert self._wake_camera is not None
+    while True:
+      quiet_for = time.monotonic() - self._last_activity_at
+      looked_at = (
+        self._viewer_count > 0 or self._last_viewer_at >= self._last_activity_at
+      )
+      if quiet_for >= self._wake_after_seconds and looked_at:
+        break
+      # Check again when the quiet could be long enough, or shortly, to
+      # notice a viewer arriving.
+      remaining = self._wake_after_seconds - quiet_for
+      await asyncio.sleep(max(remaining, self._wake_after_seconds / 4))
+    logger.info(
+      'Camera: connected but no picture for %gs; switching the camera on',
+      self._wake_after_seconds,
+    )
+    try:
+      await self._wake_camera()
+    except Exception:
+      logger.exception('Camera: switching the camera on failed')
 
   async def _publish(self, jpeg: bytes) -> None:
     self._frame_count += 1
     self._latest = Frame(self._frame_count, jpeg, time.monotonic())
+    self._last_activity_at = self._latest.received_at
     if self._state != STATE_STREAMING:
       self._state = STATE_STREAMING
       self._backoff.reset()

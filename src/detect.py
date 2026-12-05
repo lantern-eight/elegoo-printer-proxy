@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 _CC2_DISCOVERY_PORT = 52700
 _CC1_DISCOVERY_PORT = 3000
 _CC2_DISCOVERY_MSG = json.dumps({'id': 0, 'method': 7000}).encode()
-_CC1_DISCOVERY_MSG = b'M99999'
+CC1_DISCOVERY_MSG = b'M99999'
 
 
 class _UDPProbe(asyncio.DatagramProtocol):
@@ -29,7 +29,7 @@ class _UDPProbe(asyncio.DatagramProtocol):
       self._future.set_exception(exception)
 
 
-async def _probe_udp(
+async def probe_udp(
   ip: str,
   port: int,
   message: bytes,
@@ -55,8 +55,8 @@ async def _probe_udp(
 async def detect_printer_type(ip: str, probe_timeout: float = 3.0) -> str:
   '''Probe a printer to determine its type. Returns 'cc1' or 'cc2'.'''
   cc2_response, cc1_response = await asyncio.gather(
-    _probe_udp(ip, _CC2_DISCOVERY_PORT, _CC2_DISCOVERY_MSG, probe_timeout),
-    _probe_udp(ip, _CC1_DISCOVERY_PORT, _CC1_DISCOVERY_MSG, probe_timeout),
+    probe_udp(ip, _CC2_DISCOVERY_PORT, _CC2_DISCOVERY_MSG, probe_timeout),
+    probe_udp(ip, _CC1_DISCOVERY_PORT, CC1_DISCOVERY_MSG, probe_timeout),
   )
 
   if cc2_response is not None:

@@ -39,3 +39,10 @@ class TestCreateCameraMux:
     config = make_config(tmp_path, camera_idle_close=idle_close)
     mux = create_camera_mux(config, 'cc2')
     assert mux.idle_close_seconds == idle_close
+
+  def test_cc1_camera_is_switched_on_by_the_proxy(self, tmp_path):
+    # The CC1's camera is off after power-on; the CC2's is always on.
+    cc1 = create_camera_mux(make_config(tmp_path, printer_type='cc1'), 'cc1')
+    cc2 = create_camera_mux(make_config(tmp_path, printer_type='cc2'), 'cc2')
+    assert cc1.wakes_camera is True
+    assert cc2.wakes_camera is False
